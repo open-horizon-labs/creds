@@ -3,8 +3,9 @@
 set -eu
 umask 077
 cd "$(dirname "$0")"
-if [ "$#" -ne 2 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
-    echo 'Usage: sh install.sh /absolute/path/database.kdbx /absolute/path/keyfile' >&2
+# Without paths: keep the configured vault, or let a wm³ swarm deliver it.
+if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; }; then
+    echo 'Usage: sh install.sh [/absolute/path/database.kdbx /absolute/path/keyfile]' >&2
     exit 2
 fi
 lib=$HOME/.local/lib/creds
@@ -21,7 +22,7 @@ if [ ! -x "$lib/venv/bin/python" ]; then
 fi
 python=$lib/venv/bin/python
 uv pip install --python "$python" 'pykeepass==4.2.0'
-"$python" -I - "$config/vault.json" "$1" "$2" <<'PY'
+[ "$#" -eq 0 ] || "$python" -I - "$config/vault.json" "$1" "$2" <<'PY'
 import json, sys
 from pathlib import Path
 config, db, key = map(Path, sys.argv[1:])
@@ -35,7 +36,7 @@ else:
     with config.open('x') as out:
         json.dump(settings, out)
 PY
-install -m 600 creds.py omp_key.py "$lib/"
+install -m 600 creds.py merge.py omp_key.py "$lib/"
 install -m 600 SKILL.md "$skill/SKILL.md"
 for target in "$bin/creds" "$lib/omp-key"; do
     script=creds.py

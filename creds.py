@@ -1,5 +1,6 @@
 """Use named entries in a dedicated Strongbox/KeePass database."""
 import argparse
+from datetime import timedelta
 import fcntl
 import getpass
 import http.client
@@ -15,6 +16,8 @@ from urllib.parse import urlsplit
 import warnings
 
 from pykeepass import PyKeePass
+
+from merge import merge, snapshot
 
 
 class Problem(Exception):
@@ -103,12 +106,7 @@ def imported(name, file):
     return values[0]
 
 
-def store(db, key, name, url, password):
-    parts = name.split('/')
-    if any(not p.isprintable() or not p.strip() or p in ('.', '..') for p in parts):
-        raise Problem('use Group/Title or Title')
-    if url:
-        origin(url)
+def rewrite(db, key, change):
     # Lock other creds writers. Strongbox is independent: detect external saves
     # during the read-modify-write and replace only a verified encrypted file.
     db = db.resolve(strict=True)
@@ -116,20 +114,8 @@ def store(db, key, name, url, password):
         fcntl.flock(lock, fcntl.LOCK_EX)
         before = db.stat()
         vault = open_vault(db, key)
-        entry = lookup(vault, name)
-        if entry is not None:
-            if state(entry) != 'pending' or not password or (url and url != entry.url):
-                raise Problem('entry exists; edit it in Strongbox')
-            entry.password = password
-            entry.touch(modify=True)
-        else:
-            group = vault.root_group
-            for part in parts[:-1]:
-                groups = [g for g in group.subgroups if g.name == part]
-                if len(groups) > 1 or (groups and groups[0] == vault.recyclebin_group):
-                    raise Problem('ambiguous or deleted group')
-                group = groups[0] if groups else vault.add_group(group, part)
-            vault.add_entry(group, parts[-1], '', password, url=url)
+        if change(vault) is False:
+            return False
         with tempfile.TemporaryDirectory(dir=db.parent) as tmp:
             out = Path(tmp) / 'new.kdbx'
             with out.open('xb') as stream:
@@ -137,13 +123,53 @@ def store(db, key, name, url, password):
                 stream.flush()
                 os.fsync(stream.fileno())
             out.chmod(stat.S_IRUSR | stat.S_IWUSR)
-            saved = lookup(open_vault(out, key), name)
-            if saved is None or (saved.password or '') != password:
-                raise Problem('failed to verify new entry')
+            if snapshot(open_vault(out, key)) != snapshot(vault):
+                raise Problem('failed to verify the saved vault')
             now = db.stat()
             if before.st_ino != now.st_ino or before.st_mtime_ns != now.st_mtime_ns:
-                raise Problem('vault changed during save; retry after Strongbox finishes')
+                raise Problem('vault changed during save; retry')
             os.replace(out, db)
+    return True
+
+
+def combine(db, key, other):
+    try:
+        changed = rewrite(db, key, lambda vault: merge(vault, open_vault(other, key)))
+    except ValueError as error:
+        raise Problem(str(error)) from None
+    print('merged' if changed else 'unchanged')
+
+
+def store(db, key, name, url, password, replace=False):
+    parts = name.split('/')
+    if any(not p.isprintable() or not p.strip() or p in ('.', '..') for p in parts):
+        raise Problem('use Group/Title or Title')
+    if url:
+        origin(url)
+
+    def change(vault):
+        entry = lookup(vault, name)
+        if entry is None:
+            group = vault.root_group
+            for part in parts[:-1]:
+                # Two members can each create a group before they meet. Use one.
+                groups = [g for g in group.subgroups if g.name == part and g != vault.recyclebin_group]
+                group = min(groups, key=lambda g: str(g.uuid)) if groups else vault.add_group(group, part)
+            vault.add_entry(group, parts[-1], '', password, url=url)
+            return
+        if not password or not replace and (state(entry) != 'pending' or (url and url != entry.url)):
+            raise Problem('entry exists; pass --replace to change it, or edit it in Strongbox')
+        previous = entry.mtime
+        if entry.password:
+            entry.save_history()
+        entry.password = password
+        if url:
+            entry.url = url
+        entry.touch(modify=True)
+        # Times count whole seconds. An edit must be newer than what it replaces.
+        entry.mtime = max(entry.mtime, previous + timedelta(seconds=1))
+
+    rewrite(db, key, change)
     print('ready' if password else 'pending: fill the Password field in Strongbox and save')
 
 
@@ -208,11 +234,13 @@ def main():
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('list', help='show group/title and readiness only')
     commands.add_parser('search', help='match group/title, tags or service host').add_argument('query')
+    commands.add_parser('merge', help='bring in another copy of this vault').add_argument('file', type=Path)
     for action in ('add', 'import', 'wait', 'request'):
         p = commands.add_parser(action)
         p.add_argument('name')
         if action in ('add', 'import'):
             p.add_argument('--url', help='HTTPS service origin for bearer requests')
+            p.add_argument('--replace', action='store_true', help='change an existing entry, keeping the old value in its history')
         if action == 'add':
             p.add_argument('--prepare', action='store_true', help='leave password blank for Strongbox')
         if action == 'import':
@@ -231,6 +259,8 @@ def main():
     db, key = paths()
     if args.action == 'wait':
         return wait_for(db, key, args.name, args.timeout)
+    if args.action == 'merge':
+        return combine(db, key, args.file)
     if args.action in ('add', 'import'):
         if args.action == 'import':
             password = imported(args.env, args.file)
@@ -242,7 +272,7 @@ def main():
                 password = getpass.getpass('Password or API key: ')
         if not password:
             raise Problem('empty or missing credential')
-        return store(db, key, args.name, args.url, password)
+        return store(db, key, args.name, args.url, password, args.replace)
     vault = open_vault(db, key)
     if args.action == 'run':
         return run(vault, args.env, args.command)

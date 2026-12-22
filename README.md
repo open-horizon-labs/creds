@@ -1,6 +1,6 @@
 # creds
 
-Use a credential by name instead of pasting it into a chat, a shell command or a project file. Manage entries in Strongbox or another KeePass client. A local command reads the same KDBX file; no daemon, cloud account or agent runtime required.
+Use a credential by name instead of pasting it into a chat, a shell command or a project file. Manage entries in Strongbox or another KeePass client. A local command reads and writes the same KDBX file; no daemon, cloud account or agent runtime required.
 
 ```sh
 creds search openai
@@ -8,7 +8,7 @@ creds request Models/OpenAI GET /v1/models
 creds run --env OPENAI_API_KEY=Models/OpenAI -- python eval.py
 ```
 
-## Set up on macOS
+## Set up
 
 1. Create a **dedicated keyfile-only** KDBX database for unattended use. Do not use your personal password database. Keep both files private, outside your checkout, and back them up securely. The keyfile alone unlocks every entry in this database.
 2. Install [uv](https://docs.astral.sh/uv/) and put `~/.local/bin` on PATH. From a reviewed checkout run:
@@ -17,6 +17,8 @@ creds run --env OPENAI_API_KEY=Models/OpenAI -- python eval.py
 sh install.sh "$HOME/Vault/Agents.kdbx" "$HOME/Keys/Agents.key"
 creds list
 ```
+
+Run `sh install.sh` without paths to update an existing install, or on a [wm³](https://github.com/open-horizon-labs/wm3) member, where the swarm delivers the vault and writes the configuration.
 
 The installer creates a Python environment under `~/.local/lib/creds`, writes file paths to `~/.config/creds/vault.json`, and installs [the agent skill](SKILL.md) under `~/.agents/skills/creds`. Restart your agent to discover the skill. For an isolated vault set **both** `CREDS_DB` and `CREDS_KEYFILE` to absolute paths. Never let an untrusted project choose your configuration.
 
@@ -36,7 +38,11 @@ creds add Models/OpenAI --url https://api.openai.com
 creds import Models/OpenAI --env OPENAI_API_KEY --file .env --url https://api.openai.com
 ```
 
-Omit `--file` to import from the environment. Importing does not remove existing plaintext copies. `wait --timeout 0` checks once. Ready means the password is populated and not expired, not that the service accepted it. Only changes visible in the Mac's file count; this tool does not sync. Rotate populated entries in Strongbox. Avoid simultaneous edits: the CLI locks its own writers and checks for external saves before replacing the encrypted file, but cannot coordinate unsaved edits with other apps.
+Omit `--file` to import from the environment. Importing does not remove existing plaintext copies. `wait --timeout 0` checks once. Ready means the password is populated and not expired, not that the service accepted it. Add `--replace` to `add` or `import` to rotate a populated entry; the old value stays in its history. The CLI locks its own writers and checks for external saves before replacing the encrypted file, but cannot coordinate unsaved edits with other apps.
+
+## Keep several copies
+
+`creds merge OTHER.kdbx` brings another copy of the same vault, with the same keyfile, into yours. The newest edit of an entry wins and the other version goes to its history. Moves and deletions carry over; an entry edited after it was deleted elsewhere survives. Merging in both directions gives both copies the same entries, and merging again writes nothing. This tool doesn't transport files. wm³ does, and runs the merge on every member.
 
 ## Choose the narrowest consumer
 
