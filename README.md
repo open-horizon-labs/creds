@@ -42,7 +42,7 @@ Omit `--file` to import from the environment. Importing does not remove existing
 
 ## Keep several copies
 
-`creds merge OTHER.kdbx` brings another copy of the same vault, with the same keyfile, into yours. The newest edit of an entry wins and the other version goes to its history. Moves and deletions carry over; an entry edited after it was deleted elsewhere survives. Merging in both directions gives both copies the same entries, and merging again writes nothing. This tool doesn't transport files. wm³ does, and runs the merge on every member.
+`creds merge OTHER.kdbx` brings another copy of the same vault, with the same keyfile, into yours. The newest edit of an entry wins and the other version goes to its history. Moves and deletions carry over; an entry edited after it was deleted elsewhere survives. Merging in both directions gives both copies the same entries, and merging again writes nothing. If the other copy has a new keyfile, `creds merge OTHER.kdbx --keyfile OTHER.key` merges it and replaces your keyfile with that one. This tool doesn't transport files. wm³ does, and runs the merge on every member.
 
 ## Choose the narrowest consumer
 

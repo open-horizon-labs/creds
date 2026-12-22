@@ -140,6 +140,38 @@ class Copies(unittest.TestCase):
         self.assertEqual(sorted(path for path, _ in creds.entries(vault)), ['Other/One', 'Providers/Two'])
         self.assertEqual([a.data for a in self.entry(vault, 'One').attachments], [b'certificate'])
 
+    def test_a_new_keyfile_is_taken_over_with_both_sides_entries(self):
+        new = self.root / 'new'
+        new.write_bytes(os.urandom(32))
+        mine = self.root / 'mine'
+        mine.write_bytes(self.key.read_bytes())
+        self.edit('a', self.password('One', 'from a', 5))
+        self.edit('b', self.password('Two', 'from b', 6))
+        before = (self.root / 'a').read_bytes()
+
+        # The keyfile must open the other copy, or nothing changes.
+        with self.assertRaises(creds.Problem):
+            creds.combine(self.root / 'a', mine, self.root / 'b', new)
+        self.assertEqual((self.root / 'a').read_bytes(), before)
+        self.assertEqual(mine.read_bytes(), self.key.read_bytes())
+
+        other = self.open('b')
+        other.keyfile = str(new)
+        other.save()
+        creds.combine(self.root / 'a', mine, self.root / 'b', new)
+        self.assertEqual(mine.read_bytes(), new.read_bytes())
+        self.assertEqual(mine.stat().st_mode & 0o777, 0o600)
+        vault = creds.open_vault(self.root / 'a', mine)
+        self.assertEqual([self.entry(vault, t).password for t in ('One', 'Two')], ['from a', 'from b'])
+        with self.assertRaises(creds.Problem):
+            creds.open_vault(self.root / 'a', self.key)
+
+        # Stopped between the two replacements: the vault is new, the keyfile old.
+        mine.write_bytes(self.key.read_bytes())
+        creds.combine(self.root / 'a', mine, self.root / 'b', new)
+        self.assertEqual(mine.read_bytes(), new.read_bytes())
+        self.assertEqual(self.entry(creds.open_vault(self.root / 'a', mine), 'One').password, 'from a')
+
     def test_another_vault_is_refused(self):
         # pykeepass starts every vault from one template. Apps give each its own ID.
         other = create_database(str(self.root / 'b'), keyfile=str(self.key))

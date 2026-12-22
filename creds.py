@@ -106,35 +106,52 @@ def imported(name, file):
     return values[0]
 
 
-def rewrite(db, key, change):
+def rewrite(db, key, change, new_key=None):
     # Lock other creds writers. Strongbox is independent: detect external saves
     # during the read-modify-write and replace only a verified encrypted file.
-    db = db.resolve(strict=True)
+    db, key = db.resolve(strict=True), key.resolve(strict=True)
     with db.with_suffix('.creds.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         before = db.stat()
-        vault = open_vault(db, key)
-        if change(vault) is False:
+        try:
+            vault = open_vault(db, key)
+        except Problem:
+            if new_key is None:
+                raise
+            # An earlier change of keyfile stopped after replacing the vault.
+            vault = open_vault(db, new_key)
+        if change(vault) is False and new_key is None:
             return False
-        with tempfile.TemporaryDirectory(dir=db.parent) as tmp:
+        with (tempfile.TemporaryDirectory(dir=db.parent) as tmp,
+              tempfile.TemporaryDirectory(dir=key.parent) as key_tmp):
             out = Path(tmp) / 'new.kdbx'
+            key_out = Path(key_tmp) / 'new.key'
+            if new_key is not None:
+                with key_out.open('xb') as stream:
+                    os.fchmod(stream.fileno(), stat.S_IRUSR | stat.S_IWUSR)
+                    stream.write(new_key.read_bytes())
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                vault.keyfile = str(key_out)
             with out.open('xb') as stream:
                 vault.save(stream)
                 stream.flush()
                 os.fsync(stream.fileno())
             out.chmod(stat.S_IRUSR | stat.S_IWUSR)
-            if snapshot(open_vault(out, key)) != snapshot(vault):
+            if snapshot(open_vault(out, key if new_key is None else key_out)) != snapshot(vault):
                 raise Problem('failed to verify the saved vault')
             now = db.stat()
             if before.st_ino != now.st_ino or before.st_mtime_ns != now.st_mtime_ns:
                 raise Problem('vault changed during save; retry')
             os.replace(out, db)
+            if new_key is not None:
+                os.replace(key_out, key)
     return True
 
 
-def combine(db, key, other):
+def combine(db, key, other, new_key=None):
     try:
-        changed = rewrite(db, key, lambda vault: merge(vault, open_vault(other, key)))
+        changed = rewrite(db, key, lambda vault: merge(vault, open_vault(other, new_key or key)), new_key)
     except ValueError as error:
         raise Problem(str(error)) from None
     print('merged' if changed else 'unchanged')
@@ -234,7 +251,9 @@ def main():
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('list', help='show group/title and readiness only')
     commands.add_parser('search', help='match group/title, tags or service host').add_argument('query')
-    commands.add_parser('merge', help='bring in another copy of this vault').add_argument('file', type=Path)
+    p = commands.add_parser('merge', help='bring in another copy of this vault')
+    p.add_argument('file', type=Path)
+    p.add_argument('--keyfile', type=Path, help='the keyfile that copy uses; it replaces yours')
     for action in ('add', 'import', 'wait', 'request'):
         p = commands.add_parser(action)
         p.add_argument('name')
@@ -260,7 +279,7 @@ def main():
     if args.action == 'wait':
         return wait_for(db, key, args.name, args.timeout)
     if args.action == 'merge':
-        return combine(db, key, args.file)
+        return combine(db, key, args.file, args.keyfile)
     if args.action in ('add', 'import'):
         if args.action == 'import':
             password = imported(args.env, args.file)
