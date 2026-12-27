@@ -3,7 +3,7 @@ BINDIR = /usr/bin
 UNITDIR ?= /usr/lib/systemd/system
 BUILD = CGO_ENABLED=0 $(GO) build -trimpath -mod=readonly
 
-.PHONY: broker relay install-broker install-relay install-units test
+.PHONY: broker relay install-broker install-laptop install-relay install-units test
 broker:
 	$(BUILD) -o creds-broker .
 
@@ -13,6 +13,11 @@ relay:
 install-broker: broker install-units
 	install -Dm755 creds-broker $(DESTDIR)$(BINDIR)/creds-broker
 	install -Dm644 fleet_reader.py $(DESTDIR)/opt/fleet-approvals/fleet_reader.py
+
+install-laptop: broker
+	install -Dm755 creds-broker $(DESTDIR)$(BINDIR)/creds-broker
+	install -Dm644 ../packaging/polkit/org.openhorizon.creds.policy $(DESTDIR)/usr/share/polkit-1/actions/org.openhorizon.creds.policy
+	install -Dm644 -t $(DESTDIR)$(UNITDIR) ../packaging/systemd/creds-laptop.socket ../packaging/systemd/creds-laptop@.service
 
 install-relay: relay install-units
 	install -Dm755 creds-relay $(DESTDIR)$(BINDIR)/creds-relay

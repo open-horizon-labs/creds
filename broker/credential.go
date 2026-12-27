@@ -47,6 +47,26 @@ type credentialRequest struct {
 	Method  string   `json:"method"`
 }
 
+func (r credentialRequest) validMethod() bool {
+	if r.Op == "grant" {
+		return r.Method == "phone" || r.Method == "laptop"
+	}
+	return r.Method == ""
+}
+
+func (r credentialRequest) discovery() bool {
+	return r.Op == "catalog" || r.Op == "targets"
+}
+
+// Presence is advisory. Discovery never opens an authentication prompt or
+// holds the grant lock, and cannot authorize a subsequent request.
+func approvalTargets(ctx context.Context) []byte {
+	if laptopReady(ctx) {
+		return []byte("phone\nlaptop")
+	}
+	return []byte("phone")
+}
+
 // Only the broker constructs Allowed or Automatic. Never forward client JSON.
 type readerQuery struct {
 	Op        string   `json:"op"`
@@ -88,7 +108,7 @@ func (p credentialPeer) connectedUntil(child int) bool {
 }
 
 func (p credentialPeer) alive() bool {
-	if p.owner == (agentIdentity{}) { // catalog only
+	if p.owner == (agentIdentity{}) { // catalog and target discovery only
 		return p.connectedUntil(-1)
 	}
 	// The foreground wait can end during approval. Recheck the original
@@ -158,10 +178,10 @@ func serveCredential(handle func(context.Context, credentialPeer, credentialRequ
 		return err
 	}
 	if review {
-		if req.Op != "grant" || req.Method != "phone" || !p.alive() {
+		if req.Op != "grant" || !p.alive() {
 			return errSession
 		}
-	} else if req.Op != "catalog" {
+	} else if !req.discovery() {
 		p.owner, p.peerStart, err = agentForPeer(p.pid, p.uid, true)
 		if err != nil {
 			return err
@@ -186,6 +206,9 @@ func serveCredential(handle func(context.Context, credentialPeer, credentialRequ
 }
 
 func localCredential(ctx context.Context, p credentialPeer, req credentialRequest) ([]byte, error) {
+	if req.Op == "targets" {
+		return approvalTargets(ctx), nil
+	}
 	if req.Op == "remind" {
 		if !chatID.MatchString(req.Ref) || !p.alive() {
 			return nil, errSession
@@ -198,6 +221,9 @@ func localCredential(ctx context.Context, p credentialPeer, req credentialReques
 	session := grantSession{dir: grantDir, owner: p.owner, read: queryReader, now: bootSeconds,
 		alive: p.alive,
 		consent: func(ctx context.Context, scope grantScope) error {
+			if req.Method == "laptop" {
+				return approveLaptop(ctx, scope)
+			}
 			return approveGrant(ctx, p.username, scope)
 		},
 	}
@@ -215,20 +241,26 @@ func parseCredentialRequest(r io.Reader) (credentialRequest, error) {
 	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
 		return req, errors.New("invalid credential request")
 	}
+	if !req.validMethod() {
+		return req, errors.New("invalid approval method")
+	}
 	switch req.Op {
-	case "read", "grant", "catalog", "status", "revoke", "remind", "observe":
+	case "read", "grant", "catalog", "targets", "status", "revoke", "remind", "observe":
 		return req, nil
 	}
 	return req, errors.New("unsupported credential operation")
 }
 
 var (
-	errFields = errors.New("exact field lookup failed")
-	errNeed   = errors.New("no active grant for item")
-	errPrep   = errors.New("grant scope rejected before dispatch")
-	errWake   = errors.New("phone not connected")
-	errDeny   = errors.New("approval denied")
-	errTime   = errors.New("approval timed out")
+	errFields        = errors.New("exact field lookup failed")
+	errNeed          = errors.New("no active grant for item")
+	errPrep          = errors.New("grant scope rejected before dispatch")
+	errWake          = errors.New("phone not connected")
+	errDeny          = errors.New("approval denied")
+	errTime          = errors.New("approval timed out")
+	errLaptopOffline = errors.New("laptop unavailable")
+	errLaptopDenied  = errors.New("laptop approval denied")
+	errLaptopTimeout = errors.New("laptop approval timed out")
 )
 
 // Negative replies contain only a fixed five-byte frame followed by EOF.
@@ -245,6 +277,9 @@ var refusals = [...]struct {
 	{"grant", "-WAKE", errWake},
 	{"grant", "-DENY", errDeny},
 	{"grant", "-TIME", errTime},
+	{"grant", "-OFFL", errLaptopOffline},
+	{"grant", "-NOPE", errLaptopDenied},
+	{"grant", "-LATE", errLaptopTimeout},
 }
 
 func refusalFrame(op string, err error) string {

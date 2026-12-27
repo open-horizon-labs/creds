@@ -214,6 +214,47 @@ func TestGrantRejectsIncompleteOrUnapprovedScope(t *testing.T) {
 	}
 }
 
+func TestLaptopDecisionRequiresLiveOriginalSession(t *testing.T) {
+	req, err := parseCredentialRequest(strings.NewReader(`{"op":"grant","method":"laptop","items":["backup://Team/id:def"],"minutes":1,"reason":"Check service"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, alive := int64(1), true
+	s := grantSession{
+		dir: t.TempDir(), owner: agentIdentity{1000, 123, 456, "omp", "12345678-1234-1234-1234-123456789abc"},
+		alive: func() bool { return alive }, now: func() (int64, error) { return now, nil },
+		read: func(context.Context, readerQuery) ([]byte, error) { return []byte(testCatalog), nil },
+	}
+	for _, refusal := range []error{errLaptopOffline, errLaptopDenied, errLaptopTimeout, nil} {
+		alive = true
+		s.consent = func(context.Context, grantScope) error {
+			if refusal == nil {
+				alive = false // lost the requester while authenticating
+			}
+			return refusal
+		}
+		if data, err := s.handle(t.Context(), req); err == nil || len(data) != 0 ||
+			(refusal != nil && !errors.Is(err, refusal)) {
+			t.Fatal("unexpected laptop outcome", refusal, err)
+		}
+		if m, err := s.load(now); err != nil || len(m) != 0 {
+			t.Fatal("failed laptop approval left a lease", err)
+		}
+	}
+	alive = true
+	s.consent = func(context.Context, grantScope) error { return nil }
+	if _, err := s.handle(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := s.load(now); err != nil || len(m) != 1 || m[req.Items[0]].Until != 61 {
+		t.Fatal("wrong scope or duration", m, err)
+	}
+	s.owner.Session = "12345678-1234-1234-1234-123456789abd"
+	if m, err := s.load(now); err != nil || len(m) != 0 {
+		t.Fatal("unrelated session received a grant", err)
+	}
+}
+
 func TestPhoneRequestBindsGrant(t *testing.T) {
 	s, err := resolveScope(agentIdentity{1000, 123, 456, "omp", "12345678-1234-1234-1234-123456789abc"}, requestGrant(), []byte(testCatalog))
 	if err != nil {

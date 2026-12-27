@@ -307,7 +307,7 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 			return nil, denied
 		}
 	case "grant":
-		if len(r.Items) == 0 || len(r.Items) > 32 || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || r.Method != "phone" {
+		if len(r.Items) == 0 || len(r.Items) > 32 || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || !r.validMethod() {
 			return nil, errPrep
 		}
 		for _, item := range r.Items {

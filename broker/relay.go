@@ -26,10 +26,10 @@ type relayEnvelope struct {
 func (e relayEnvelope) valid() bool {
 	const zeroUUID = "00000000-0000-0000-0000-000000000000"
 	r, a := e.Request, e.Owner
-	if !sessionUUID.MatchString(e.Boot) || e.Boot == zeroUUID || (r.Method != "" && r.Method != "phone") {
+	if !sessionUUID.MatchString(e.Boot) || e.Boot == zeroUUID || !r.validMethod() {
 		return false
 	}
-	if r.Op == "catalog" {
+	if r.discovery() {
 		return a == (agentIdentity{})
 	}
 	if a.UID <= 0 || a.PID <= 1 || a.Start == 0 || !sessionUUID.MatchString(a.Session) || a.Session == zeroUUID ||
@@ -44,7 +44,7 @@ func (e relayEnvelope) valid() bool {
 	case "observe":
 		return r.validObservation()
 	case "grant":
-		if r.Method != "phone" || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || len(r.Items) == 0 || len(r.Items) > 32 {
+		if !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || len(r.Items) == 0 || len(r.Items) > 32 {
 			return false
 		}
 		for _, item := range r.Items {
@@ -133,7 +133,7 @@ func exchangeRelay(cmd *exec.Cmd, p credentialPeer, limit int) ([]byte, error) {
 		return nil, errRelay
 	}
 	defer unix.Close(child)
-	// Abort a pending phone prompt on disconnect, including when a different
+	// Abort a pending approval on disconnect, including when a different
 	// process inherited the caller's socket. Don't wait for a response first.
 	connected := make(chan bool, 1)
 	go func() {

@@ -2,7 +2,7 @@
 
 Use this when you need human approval before an agent can read from an exported KeePass snapshot. For an unattended, dedicated agent vault, use [the normal installer](../README.md) instead. It installs none of these services.
 
-Choose **one role per socket**. A Linux broker reads a local snapshot and verifies a signed phone decision. A worker relay verifies the local caller and forwards requests over a pinned SSH connection to a Linux broker. A worker does not need the snapshot, reader, phone enrollment or a copy of the broker's unlock password.
+Choose **one role per socket**. A Linux broker reads a local snapshot and verifies the chosen approval: phone by default, or an enrolled Linux laptop. A worker relay verifies the local caller and forwards requests over a pinned SSH connection to a Linux broker. A worker does not need the snapshot, reader, signing keys or a copy of the broker's unlock password.
 
 ## What is trusted
 
@@ -62,6 +62,28 @@ Install `creds-service` at `/usr/local/bin/creds-service` on the consumer. In ro
 - `delegated`: only `allow` permits the exact observation. Cache for five minutes from the original decision window, bound to the rule and session; `creds revoke` clears it. Unknown, timeout or denial is not a request for a credential.
 
 For review, install `creds-review` at `/usr/local/libexec/creds-review` with a separate unprivileged `fleet-review` account. Set `/etc/fleet-observe/review.json` to `{"url":"http://127.0.0.1:8080/v1/chat/completions","model":"local-model"}`. Optional `token_file` must be under `/etc/fleet-observe/`. Files must be root-owned, readable only by root and the review group. Use a trusted network or authenticated tunnel. Only the fixed policy text is sent; the reviewer does not see the conversation, agent claims, results, or vault. This assesses an operator-defined objective, not inferred user intent. Check `journalctl -t creds-observe` before enabling delegation. No review can issue a vault grant.
+
+## Optional laptop approval
+
+`creds targets` lists `laptop` only when the broker can reach the enrolled, unlocked graphical session. The ordinary review still shows the purpose, requesting session, items, fields and duration. Choosing the laptop asks the seat owner to authenticate through the system's Polkit/PAM stack. **Check the request on the laptop before authenticating.** The system prompt summarizes the request, not every field. PAM decides which factors are available, including any phone integration already installed for system prompts. This option does not change PAM or sudo. A failed request never switches targets.
+
+On the laptop, stage `make install-laptop DESTDIR="$PWD/../laptop-stage"` and install those files as root. Keep `/etc/creds-laptop` and each broker's `/etc/fleet-approvals/laptop` root-owned, mode 0700. Generate keys on the machine that uses them, with `umask 077`. Never transfer a private key. Example in `/etc/creds-laptop`:
+
+```sh
+openssl req -x509 -newkey ed25519 -noenc -days 365 -subj /CN=creds-laptop \
+  -addext basicConstraints=critical,CA:FALSE -addext keyUsage=critical,digitalSignature \
+  -addext extendedKeyUsage=serverAuth -addext subjectAltName=DNS:creds-laptop \
+  -keyout server.key -out server.crt
+```
+
+Write the local non-root account name in `user`. Pin `server.crt` in each broker's laptop directory via an authenticated administrative channel. On the laptop's own broker write `local` in `endpoint` for the root-only Unix socket. For an additional remote broker:
+
+1. In the remote broker's laptop directory, generate its own pair with the command above, using `-subj /CN=creds-broker`, `extendedKeyUsage=clientAuth`, no `subjectAltName`, and filenames `client.key` and `client.crt`. Pin **only** `client.crt` in `/etc/creds-laptop` on the laptop.
+2. Write the laptop's private network IP and port as `IP:PORT` in the remote broker's `endpoint`. Add a `[Socket]` drop-in to `creds-laptop.socket` with that additional `ListenStream=IP:PORT`. Bind only to the private interface's address and limit inbound connections to the broker. No TCP listener is enabled by default.
+3. Run `systemctl daemon-reload` and `systemctl enable --now creds-laptop.socket` on the laptop. Restart that socket after changing listeners. Upgrade relays and clients too. Check `creds targets` both locally and from a worker, including while the laptop is locked.
+
+The remote connection uses mutually pinned TLS. Both transports require a fresh signed decision bound to the whole scope. Availability is not consent. Remove the broker's `endpoint` to disable selection, or stop the laptop socket to disable all new challenges. Renew certificates and exchange their public pins before expiry; existing grants still require explicit revocation or expiry.
+
 ## Enroll a worker
 
 Use a distinct, root-only SSH key per worker and pin the broker's host key out of band. On the worker, `/etc/fleet-relay` is root-owned and private (0700): `host` contains a single hostname or IP, `known_hosts` pins the alias `fleet-approvals`, and `id_ed25519` is the worker key (0600). Do not enable agent forwarding.

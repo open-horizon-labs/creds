@@ -535,6 +535,12 @@ def _exchange(op, *, allow_missing_grant=False, **fields):
         raise Problem('Flux explicitly denied approval. Stop; do not retry, broaden scope or switch sources.')
     if op == 'grant' and response == b'-TIME':
         raise Problem('Flux approval timed out. No signed approval. Stop; do not retry or switch sources.')
+    if op == 'grant' and response == b'-OFFL':
+        raise Problem('Laptop unavailable. Stop; do not retry or switch approval methods.')
+    if op == 'grant' and response == b'-NOPE':
+        raise Problem('Laptop approval declined. Stop; do not retry or switch approval methods.')
+    if op == 'grant' and response == b'-LATE':
+        raise Problem('Laptop approval timed out. Stop; do not retry or switch approval methods.')
     if (not 5 < len(response) <= limit or not response.startswith(b'+')
             or int.from_bytes(response[1:5], 'big') != len(response) - 5):
         if op == 'observe':
@@ -546,6 +552,8 @@ def _exchange(op, *, allow_missing_grant=False, **fields):
         if op == 'catalog':
             raise Problem('backup catalog unavailable or invalid; check the broker reader. '
                           'Do not switch credential sources.')
+        if op == 'targets':
+            raise Problem('Approval targets unavailable or invalid.')
         if op == 'grant':
             raise Problem('Grant outcome unknown. Stop; do not retry or switch approval methods.')
         raise Problem(f'backup {op} outcome unknown. Stop; check ~/.local/bin/creds grants '
@@ -755,11 +763,18 @@ def _read_guidance(reference, needs_grant):
             'entitlement_request or follow the creds skill for older sessions.')
 
 
+def _targets():
+    response = _exchange('targets')
+    if response not in (b'phone', b'phone\nlaptop'):
+        raise Problem('Invalid approval targets.')
+    print(response.decode())
+
+
 def _approval_method(value):
-    if value != 'phone':
-        raise argparse.ArgumentTypeError('phone approval only. Use entitlement_request in omp. '
-                                         'Only if unavailable before dispatch, run creds preflight first, '
-                                         'then review scope with omp ask before submitting with --via phone.')
+    if value not in ('phone', 'laptop'):
+        raise argparse.ArgumentTypeError('Use entitlement_request in omp. Only if unavailable before dispatch, '
+                                         'run creds preflight first, then review scope with omp ask. '
+                                         'Use --via phone or, only by explicit user choice, --via laptop.')
     return value
 
 
@@ -854,12 +869,13 @@ def main():
     p.add_argument('target', help='pinned user@host or SHA256 fingerprint from a trusted client-key record')
     p = commands.add_parser('preflight', help='validate a proposed grant and show only its catalog rows')
     p.add_argument('items', nargs='*', metavar='ITEM', help='backup://Vault/id:ITEM_ID without a field')
-    p = commands.add_parser('grant', help='request phone approval for all fields of backup items in this session')
+    commands.add_parser('targets', help='list broker approval targets without requesting access')
+    p = commands.add_parser('grant', help='request approval for all fields of backup items in this session')
     p.add_argument('items', nargs='+', metavar='ITEM', help='backup://Vault/id:ITEM_ID or backup://Vault/Title')
     p.add_argument('--reason', required=True, help='why this agent needs these items')
     p.add_argument('--minutes', type=int, default=15, help='1–240 minutes (default: 15)')
-    p.add_argument('--via', type=_approval_method, metavar='phone', default='phone',
-                   help='Flux iPhone approval (default: %(default)s)')
+    p.add_argument('--via', type=_approval_method, metavar='{phone,laptop}', default='phone',
+                   help='approval target (default: %(default)s); laptop requires explicit user choice')
     commands.add_parser('grants', help='show backup access for this agent session')
     commands.add_parser('revoke', help='end all backup grants for this agent session')
     child = commands.add_parser('run', help='inject into a trusted process; its output is not filtered')
@@ -877,6 +893,8 @@ def main():
         return _ssh_key(args.target)
     if args.action == 'preflight':
         return _preflight(args.items)
+    if args.action == 'targets':
+        return _targets()
     if args.action in ('grant', 'grants', 'revoke'):
         response = _grant(args) if args.action == 'grant' else _exchange('status' if args.action == 'grants' else 'revoke')
         print(response.decode().rstrip('\n'))

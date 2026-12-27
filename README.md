@@ -214,11 +214,17 @@ without approval. Treat it as private, untrusted data. Use the returned
 stop. Otherwise reuse an active grant when it covers the item.
 
 For new **protected** access, use `entitlement_request` in an interactive omp session.
-It reviews the scope once and submits the selection to Flux. For example:
+The owner reviews the items, duration and approval target together. Leave
+the choice of target to the owner, not the agent. For example:
 
 ```json
-{"items":["backup://Team/id:ITEM_ID"],"reason":"Check staging status","minutes":5,"via":"phone"}
+{"items":["backup://Team/id:ITEM_ID"],"reason":"Check staging status","minutes":5}
 ```
+
+`creds targets` lists approval options, one per line, without requesting
+access. It always lists `phone` and adds `laptop` only when an enrolled
+laptop is ready. Anyone with socket access can check this. Availability
+doesn't prove approval or guarantee that a device will answer.
 
 **Only in older sessions** where the tool is missing or returned “Unknown
 tool” before dispatch, validate the full selection before asking:
@@ -233,20 +239,28 @@ access. It excludes the automatic `broker-vault` but allows items from
 `protected-broker-vault`; the broker still decides access. Fix selection errors yourself,
 remove automatic items and read those directly. Never ask or send reminders
 if preflight is missing, fails or returns unexpected rows. After successful
-preflight, use built-in omp `ask` once. Show the session,
-purpose, exact item references, titles and all field names, never values.
-Let the owner choose items, keep or shorten the proposed duration, or
-**Cancel (default)**. Stop if review is unavailable or the selection is
-unclear or empty. Submit only the reviewed selection in that same session:
+preflight, run `~/.local/bin/creds targets` and use built-in omp `ask` once.
+Show the session, purpose, exact item references, titles and all field names,
+never values. Let the owner choose items, set any duration from 1 to 240
+minutes, and choose where to approve, with **Cancel (default)**. If target
+discovery is unavailable, offer only phone or cancel. Stop if review is
+unavailable or the selection is unclear or empty. Submit only the reviewed
+selection in that same session. For phone approval:
 
 ```sh
 ~/.local/bin/creds grant 'backup://Team/id:ITEM_ID' --reason 'Check staging status' --minutes 5 --via phone
 ```
 
-Selection alone does not authorize access. Wait for a separate signed Flux
-decision on the enrolled iPhone. **Never retry a dispatched, timed-out,
-cancelled or denied request.** `--via phone` is the only method and the
-default. Request 1–32 items for 1–240 minutes (default 15). Keep `--reason`
+`--via phone` (the default) uses Flux on the enrolled iPhone. Use
+`--via laptop` only if `laptop` was listed and the owner explicitly chose
+it in the review. The laptop requires fresh local Polkit authentication
+and signs the broker's one-use challenge for that request. Neither an
+unlocked laptop nor the review itself grants access. Wait for the signed
+decision. **Never retry or switch targets after submission**, even if the
+laptop has gone offline. If the owner wants to use the phone instead, that
+requires a new request and a fresh review.
+
+Request 1–32 items for 1–240 minutes (default 15). Keep `--reason`
 printable, nonblank, free of secrets and under the 512 UTF-8 byte limit.
 The phone shows the caller and session in the signed headline. If necessary,
 the broker shortens the displayed purpose with `…` to fit the 256-byte details
@@ -262,7 +276,7 @@ already attempted, review and request the exact item now in this session.
 If the phone cannot connect,
 check connectivity. Stop on connection failure, denial, timeout or unknown
 outcome: never retry, broaden scope or switch sources. An unknown outcome
-does not tell you whether a request reached Flux.
+does not tell you whether a request reached the selected device.
 
 For **exact lookup failed**, check the catalog, not the grant flow. On a
 canonical read failure, `creds` can suggest a uniquely matching field with
