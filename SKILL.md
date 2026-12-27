@@ -29,7 +29,9 @@ For all broker operations use direct foreground bash tool calls in the same live
 
 Start with `~/.local/bin/creds ssh-key user@host` for an exact configured account. A missing pin is not a denial. A **changed** pin is a stop: never substitute another item or change the pin yourself.
 
-When you know the **client** key fingerprint from a trusted authorized-key record or a verified SSH server's accepted offer, run `~/.local/bin/creds ssh-key 'SHA256:…'` first. This checks only public keys in the automatic vault. A unique match returns the exact `reference` for `creds run`; keep its numeric field prefix. Do not request a similarly named protected key. No match or duplicates: verify the account, host and authorized fingerprint, never guess by title. This does not verify the host key or prove the private key works.
+An explicitly protected pin needs a grant even to check the public key. On `verified: false`, use the reported `item` for the review below, then repeat the lookup after approval and use only the verified `reference`. No grant is submitted by the lookup itself.
+
+When you know the **client** key fingerprint from a trusted authorized-key record or a verified SSH server's accepted offer, run `~/.local/bin/creds ssh-key 'SHA256:…'` first. Unpinned searches check only public keys in the automatic vault. A unique match returns the exact `reference` for `creds run`; keep its numeric field prefix. Do not request a similarly named protected key. No match or duplicates: verify the account, host and authorized fingerprint, never guess by title. This does not verify the host key or prove the private key works.
 
 ### Protected backup items: review once, then wait for phone approval
 
