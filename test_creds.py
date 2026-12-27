@@ -647,6 +647,29 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
                                      [{'op': 'read', 'ref': ref}, {'op': 'catalog'}])
         self.execute.assert_not_called()
 
+    def test_targets_lists_only_ready_options_without_changing_default(self):
+        requests = self.serve(b'phone', b'phone\nlaptop', b'approved', b'approved')
+        self.assertEqual(self.control('targets'), 'phone\n')
+        self.assertEqual(self.control('targets'), 'phone\nlaptop\n')
+        item = 'backup://Team/id:abc'
+        self.control('grant', item, '--reason', 'Deploy')
+        self.control('grant', item, '--reason', 'Deploy', '--via', 'laptop')
+        self.assertEqual(requests.result(), [
+            {'op': 'targets'}, {'op': 'targets'},
+            {'op': 'grant', 'items': [item], 'reason': 'Deploy', 'minutes': 15, 'method': 'phone'},
+            {'op': 'grant', 'items': [item], 'reason': 'Deploy', 'minutes': 15, 'method': 'laptop'},
+        ])
+
+    def test_targets_rejects_malformed_or_unknown_options(self):
+        for payload in (b'', b'laptop', b'phone\ndesktop', b'phone\nlaptop\n', b'phone\nlaptop\nother',
+                        b'phone\r\nlaptop', b'phone\nlaptop\xff', b'phone\nphone'):
+            with self.subTest(payload=payload), patch.object(socket, 'socket') as sock:
+                peer = sock.return_value.__enter__.return_value
+                peer.recv.side_effect = [self.frame(payload), b'']
+                with self.assertRaisesRegex(creds.Problem, 'targets'):
+                    self.control('targets')
+                peer.sendall.assert_called_once()
+
     def test_grant_scope_and_controls(self):
         requests = self.serve(b'granted\n', b'active', b'revoked', b'approved')
         items = ['backup://Team/id:ab_c', 'backup://Home/My Account']
@@ -695,6 +718,9 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
             ('grant', b'-WAKE', 'could not connect'),
             ('grant', b'-DENY', 'explicitly denied'),
             ('grant', b'-TIME', 'approval timed out'),
+            ('grant', b'-OFFL', 'Laptop unavailable.*Stop; do not retry or switch approval methods'),
+            ('grant', b'-NOPE', 'Laptop approval declined.*Stop; do not retry or switch approval methods'),
+            ('grant', b'-LATE', 'Laptop approval timed out.*Stop; do not retry or switch approval methods'),
         ):
             other = 'grant' if operation == 'read' else 'read'
             for op, reply in ((operation, frame), (operation, frame + b'!'), (other, frame)):
@@ -711,7 +737,8 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
                         if op == 'read':
                             self.cli('TOKEN=backup://Team/id:abc/password')
                         else:
-                            self.control('grant', 'backup://Team/id:abc', '--reason', 'Check staging')
+                            method = 'laptop' if frame in (b'-OFFL', b'-NOPE', b'-LATE') else 'phone'
+                            self.control('grant', 'backup://Team/id:abc', '--reason', 'Check staging', '--via', method)
                     self.assertEqual(peer.sendall.call_count, 2 if check_catalog else 1)
         self.execute.assert_not_called()
 
@@ -727,13 +754,15 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
         self.execute.assert_not_called()
 
     def test_desktop_grant_is_not_redirected(self):
-        with patch.object(socket, 'socket') as sock, patch.object(sys, 'stderr', io.StringIO()) as err:
-            with self.assertRaises(SystemExit) as rejected:
-                self.control('grant', 'backup://Team/id:abc', '--reason', 'Deploy', '--via', 'desktop')
-            self.assertEqual(rejected.exception.code, 2)
-            self.assertIn('omp ask', err.getvalue())
-            self.assertIn('--via phone', err.getvalue())
-            sock.assert_not_called()
+        for method in ('desktop', 'Laptop', 'laptop ', 'lap', 'phone\nlaptop'):
+            with self.subTest(method=method), patch.object(socket, 'socket') as sock, \
+                    patch.object(sys, 'stderr', io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as rejected:
+                    self.control('grant', 'backup://Team/id:abc', '--reason', 'Deploy', '--via', method)
+                self.assertEqual(rejected.exception.code, 2)
+                self.assertIn('omp ask', err.getvalue())
+                self.assertIn('--via phone', err.getvalue())
+                sock.assert_not_called()
 
     def test_invalid_grant_never_contacts_service(self):
         item = 'backup://Home/id:abc'

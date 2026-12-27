@@ -42,11 +42,17 @@ func remoteGrant(dir, worker string, e relayEnvelope, alive func() bool) grantSe
 		dir: filepath.Join(dir, worker, e.Boot), owner: e.Owner,
 		read: queryReader, now: bootSeconds, alive: alive,
 		consent: func(ctx context.Context, scope grantScope) error {
-			local, err := remoteApprover()
-			if err != nil || !alive() {
+			if !alive() {
 				return errRemote
 			}
 			scope.Worker, scope.Boot = worker, e.Boot
+			if e.Request.Method == "laptop" {
+				return approveLaptop(ctx, scope)
+			}
+			local, err := remoteApprover()
+			if err != nil {
+				return errRemote
+			}
 			return approveGrant(ctx, local, scope)
 		},
 	}
@@ -68,6 +74,9 @@ func remoteBroker(worker string) error {
 		fds := []unix.PollFd{{Fd: int32(os.Stdout.Fd())}}
 		n, err := unix.Poll(fds, 0)
 		return err == nil && n == 0 && ctx.Err() == nil
+	}
+	if e.Request.Op == "targets" {
+		return sendCredential(os.Stdout, approvalTargets(ctx))
 	}
 	if e.Request.Op == "remind" {
 		// A reminder is never evidence of a grant.

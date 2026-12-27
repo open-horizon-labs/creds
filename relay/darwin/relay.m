@@ -18,7 +18,7 @@ static NSDictionary *request(void) {
     }
     if (!n || n == sizeof(buf) || ![[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding]) return nil;
     NSDictionary *req = object([NSData dataWithBytesNoCopy:buf length:n freeWhenDone:NO]);
-    if (![@[@"catalog", @"status", @"grant", @"read", @"revoke", @"remind", @"observe"] containsObject:req[@"op"]]) return nil;
+    if (![@[@"catalog", @"targets", @"status", @"grant", @"read", @"revoke", @"remind", @"observe"] containsObject:req[@"op"]]) return nil;
     for (NSString *key in req) {
         id field = req[key];
         if ([key isEqual:@"items"]) {
@@ -32,8 +32,9 @@ static NSDictionary *request(void) {
             return nil;
         }
     }
-    if ([req[@"op"] isEqual:@"grant"] && ![req[@"method"] isEqual:@"phone"]) return nil;
-    if ([req[@"method"] length] && ![req[@"method"] isEqual:@"phone"]) return nil;
+    if ([req[@"op"] isEqual:@"grant"]) {
+        if (![req[@"method"] isEqual:@"phone"] && ![req[@"method"] isEqual:@"laptop"]) return nil;
+    } else if ([req[@"method"] length]) return nil;
     return req;
 }
 
@@ -105,7 +106,9 @@ static BOOL refusal(NSString *op, const uint8_t *header) {
     return [op isEqual:@"grant"] &&
         (!memcmp(header, "-SIZE", 5) || !memcmp(header, "-AUTO", 5) ||
          !memcmp(header, "-PREP", 5) || !memcmp(header, "-WAKE", 5) ||
-         !memcmp(header, "-DENY", 5) || !memcmp(header, "-TIME", 5));
+         !memcmp(header, "-DENY", 5) || !memcmp(header, "-TIME", 5) ||
+         !memcmp(header, "-OFFL", 5) || !memcmp(header, "-NOPE", 5) ||
+         !memcmp(header, "-LATE", 5));
 }
 
 // Drain exactly one frame while the peer and harness remain alive.
@@ -204,7 +207,7 @@ static BOOL relay(void) {
     alarm(5);
     NSString *boot = bootID();
     if (!req || !boot || (review && ![req[@"op"] isEqual:@"grant"])) return NO;
-    BOOL catalog = [req[@"op"] isEqual:@"catalog"];
+    BOOL catalog = [req[@"op"] isEqual:@"catalog"] || [req[@"op"] isEqual:@"targets"];
     if (!review) owner = agentForPeer(token, ompPath, &peerStart, catalog, YES);
     int queue = kqueue();
     if (!owner || queue < 0 || !watch(queue, audit_token_to_pid(token), EVFILT_PROC, NOTE_EXIT | NOTE_EXEC) ||

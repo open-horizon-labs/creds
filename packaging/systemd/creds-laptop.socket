@@ -1,0 +1,12 @@
+[Unit]
+Description=Receive broker challenges for the enrolled laptop
+
+[Socket]
+ListenStream=/run/creds-laptop.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=12
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

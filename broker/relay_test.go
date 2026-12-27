@@ -21,6 +21,10 @@ func TestRelayEnvelopeAuthorization(t *testing.T) {
 	if !e.valid() {
 		t.Fatal("phone grant rejected")
 	}
+	e.Request.Method = "laptop"
+	if !e.valid() {
+		t.Fatal("laptop grant rejected")
+	}
 	for name, change := range map[string]func(*relayEnvelope){
 		"boot":       func(e *relayEnvelope) { e.Boot = strings.ToUpper(e.Boot) },
 		"uid":        func(e *relayEnvelope) { e.Owner.UID = 0 },
@@ -42,10 +46,15 @@ func TestRelayEnvelopeAuthorization(t *testing.T) {
 		}
 	}
 	e.Owner = agentIdentity{}
-	for _, op := range []string{"catalog", "grant", "read", "revoke", "status"} {
-		e.Request.Op = op
-		e.Request.Ref = "backup://Team/First/field"
-		if e.valid() != (op == "catalog") {
+	for _, op := range []string{"catalog", "targets", "grant", "read", "revoke", "status"} {
+		e.Request = credentialRequest{Op: op}
+		if op == "grant" {
+			e.Request = requestGrant()
+		}
+		if op == "read" {
+			e.Request.Ref = "backup://Team/First/field"
+		}
+		if e.valid() != (op == "catalog" || op == "targets") {
 			t.Error("unexpected anonymous access decision for", op)
 		}
 	}
@@ -79,6 +88,7 @@ func TestRelayRefusalScopeAndEOF(t *testing.T) {
 	for frame, op := range map[string]string{
 		"-FLDS": "read", "-NEED": "read", "-PREP": "grant",
 		"-WAKE": "grant", "-DENY": "grant", "-TIME": "grant",
+		"-OFFL": "grant", "-NOPE": "grant", "-LATE": "grant",
 	} {
 		for _, input := range []string{frame, frame[:4], frame + "\n", frame + relayTestFrame} {
 			data, err := readRelayFrame(strings.NewReader(input), 2)
