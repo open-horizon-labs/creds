@@ -84,7 +84,13 @@ func remoteBroker(worker string) error {
 	}
 	data, err := s.handleLocked(ctx, dir, e.Request)
 	defer clear(data)
-	if err != nil || !alive() {
+	if !alive() {
+		return errRemote
+	}
+	if e.Request.Op == "grant" && errors.Is(err, errPhoneSize) {
+		return sendSizeRefusal(os.Stdout)
+	}
+	if err != nil {
 		return errRemote
 	}
 	return sendCredential(os.Stdout, data)

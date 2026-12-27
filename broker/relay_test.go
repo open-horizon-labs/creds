@@ -66,6 +66,15 @@ func TestRelayRejectsSSHOptionInjection(t *testing.T) {
 
 const relayTestFrame = "+\x00\x00\x00\x02OK"
 
+func TestRelaySizeRefusalRequiresExactFrame(t *testing.T) {
+	for _, frame := range []string{"-SIZE", "-SIZ", "-SIZE+", "-SIZE" + relayTestFrame, "-FAIL"} {
+		data, err := readRelayFrame(strings.NewReader(frame), 2)
+		if len(data) != 0 || err == nil || (err == errPhoneSize) != (frame == "-SIZE") {
+			t.Fatal("incorrect refusal or credential released", frame, err)
+		}
+	}
+}
+
 func TestRelayRejectsPartialOrExtraOutput(t *testing.T) {
 	for _, frame := range []string{"", "+\x00", "-\x00\x00\x00\x02OK", "+\x00\x00\x00\x00", "+\x00\x00\x00\x03ABC", relayTestFrame[:6], relayTestFrame + "\n", relayTestFrame + relayTestFrame} {
 		if data, err := readRelayFrame(strings.NewReader(frame), 2); err == nil || len(data) != 0 {

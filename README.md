@@ -141,8 +141,12 @@ decision on the enrolled iPhone. **Never retry a dispatched, timed-out,
 cancelled or denied request.** `--via phone` is the only method and the
 default. Request 1–32 items for 1–240 minutes (default 15). Keep `--reason`
 printable, nonblank, free of secrets and under the 512 UTF-8 byte limit.
-The signed details, including session, reason, item labels, IDs and request
-digest, must fit 256 UTF-8 bytes. They are not silently truncated.
+The phone shows the caller and session in the signed headline. If necessary,
+the broker shortens the displayed purpose with `…` to fit the 256-byte details
+field. The review keeps the full text and the signed digest covers it. Item
+names and IDs are never shortened or dropped. If they leave no room for a
+purpose, the broker reports “Not sent to Flux.” Stop; fewer items require a
+new review.
 
 After approval, append `/` and the exact field name (such as `password` or
 `3 API / Token`) to the item reference. Names are literal and case-sensitive,

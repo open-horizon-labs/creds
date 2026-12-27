@@ -344,6 +344,18 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
         ])
         self.execute.assert_not_called()
 
+    def test_only_exact_size_refusal_means_not_sent(self):
+        for reply in (b'-SIZE', b'-SIZ', b'-SIZE+', b'', b'-FAIL'):
+            with self.subTest(reply=reply), patch.object(socket, 'socket') as sock:
+                peer = sock.return_value.__enter__.return_value
+                peer.recv.side_effect = [reply, b'']
+                with self.assertRaises(creds.Problem) as caught:
+                    self.control('grant', 'backup://Team/id:abc', '--reason', 'Check staging')
+                message = str(caught.exception)
+                self.assertEqual('Not sent to Flux' in message, reply == b'-SIZE')
+                self.assertEqual('256' in message, reply == b'-SIZE')
+                peer.sendall.assert_called_once()
+
     def test_unverified_session_is_not_a_denial_or_an_empty_grant_list(self):
         with patch.object(socket, 'socket') as sock:
             client = sock.return_value.__enter__.return_value

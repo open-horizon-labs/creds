@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -139,6 +140,32 @@ func resolveScope(agent agentIdentity, req credentialRequest, data []byte) (gran
 	return scope, nil
 }
 
+var errPhoneSize = errors.New("signed details exceed 256 bytes")
+
+// The review and the digest use the original reason. Only the phone's
+// display copy may be shortened. Count the quotes and escaped characters
+// in the signed representation, never split a UTF-8 character.
+func phonePurpose(reason string, budget int) (string, error) {
+	quoted := strconv.Quote(reason)
+	if len(quoted) <= budget {
+		return quoted, nil
+	}
+	budget -= len(`"…"`)
+	for i, r := range reason {
+		// validText allows only printable runes; only these two need escaping.
+		if r == '"' || r == '\\' {
+			budget--
+		}
+		if i+utf8.RuneLen(r) > budget {
+			if i == 0 || strings.TrimSpace(reason[:i]) == "" {
+				return "", errPhoneSize
+			}
+			return strconv.Quote(reason[:i] + "…"), nil
+		}
+	}
+	return "", errPhoneSize
+}
+
 func (s grantScope) phoneMessage() (string, string, error) {
 	// Stock Flux puts Service in “Approve ... for user ...?” and shows
 	// RHost separately under “From:”. Both are part of the signed message.
@@ -151,20 +178,24 @@ func (s grantScope) phoneMessage() (string, string, error) {
 	if len(s.Labels) == 1 {
 		count = "1 backup item"
 	}
-	headline := fmt.Sprintf("%d min of read access to all fields in %s", s.Minutes, count)
+	// Each signed field has its own budget. Put the requester beside the
+	// duration, leaving the details field for the full purpose and item IDs.
+	requester := fmt.Sprintf("%s session %.12s", s.Agent.Name, s.Agent.Session)
+	if s.Worker != "" {
+		requester = s.Worker + " / " + requester
+	}
+	headline := fmt.Sprintf("%d min of read access to all fields in %s (%s)", s.Minutes, count, requester)
 	// These separators are trusted formatting. User-supplied text must be
 	// printable and can't introduce another line or hide an item.
 	const line = "\u2028"
-	source := fmt.Sprintf("%s session %.12s%sPurpose: %q%sItems:%s%s%sRequest: %x",
-		s.Agent.Name, s.Agent.Session, line, s.Reason, line, line, strings.Join(s.Labels, line), line, sum[:12])
-	if s.Worker != "" {
-		source = s.Worker + " / " + source
+	const prefix = "Purpose: "
+	const fieldBytes = 256
+	suffix := fmt.Sprintf("%sItems:%s%s%sRequest: %x", line, line, strings.Join(s.Labels, line), line, sum[:12])
+	purpose, err := phonePurpose(s.Reason, fieldBytes-len(prefix)-len(suffix))
+	if err != nil || len(headline) > fieldBytes {
+		return "", "", errPhoneSize
 	}
-	// Never omit items or truncate the scope to fit the provider's byte limit.
-	if len(headline) > 256 || len(source) > 256 {
-		return "", "", errors.New("request too long for phone approval")
-	}
-	return headline, source, nil
+	return headline, prefix + purpose + suffix, nil
 }
 
 type grantSession struct {
