@@ -173,6 +173,16 @@ def merge(vault, other):
     return snapshot(vault) != before
 
 
+def last_change(vault, node):
+    return max(when(vault, node, MODIFIED), when(vault, node, MOVED))
+
+
+def remove_entry(vault, entry):
+    # A rapid rotation can put the modification time ahead of the clock.
+    deleted = max(datetime.now(timezone.utc), last_change(vault, entry._element))
+    bury(vault, {entry.uuid: deleted})
+
+
 def bury(vault, theirs):
     held = vault.tree.getroot().find('Root/DeletedObjects')
     if held is None:
@@ -186,7 +196,7 @@ def bury(vault, theirs):
             mine[key] = time
 
     def dead(key, node):
-        return key in mine and mine[key] >= max(when(vault, node, MODIFIED), when(vault, node, MOVED))
+        return key in mine and mine[key] >= last_change(vault, node)
 
     for key, node in nodes(vault, 'Entry').items():
         if dead(key, node):

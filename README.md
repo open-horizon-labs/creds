@@ -40,6 +40,21 @@ creds import Models/OpenAI --env OPENAI_API_KEY --file .env --url https://api.op
 
 Omit `--file` to import from the environment. Importing does not remove existing plaintext copies. `wait --timeout 0` checks once. Ready means the password is populated and not expired, not that the service accepted it. Add `--replace` to `add` or `import` to rotate a populated entry; the old value stays in its history. The CLI locks its own writers and checks for external saves before replacing the encrypted file, but cannot coordinate unsaved edits with other apps.
 
+## Manage entries from wm³
+
+When an agent requests a credential, check its purpose and destination, then choose an existing entry, add one in the secure field or cancel. You can also use the key beside the composer or Settings → Secrets. The agent gets the name and status, not the value. Never put a value in an ordinary chat message.
+
+Trusted clients use `creds vault`: send **one UTF-8 JSON line over a private stdin pipe**, not command arguments. It replies with one JSON line on stdout. Don't log the request or use a shell command containing a secret.
+
+| `action` | Other fields | Result |
+|---|---|---|
+| `list` | none | `entries` array of `name`, `url`, `ready` (boolean) and opaque `revision` |
+| `add` | `name`, `secret`, optional `url` | `name`; never overwrites an entry, even a blank one |
+| `replace` | `name`, `revision`, `secret`, optional `url` | `name`; keeps the previous password in history and preserves expiry |
+| `remove` | `name`, `revision` | `name`; permanently deletes the entry and its history, including on merge |
+
+All request fields are strings. Use the latest listed revision for that entry; if it changed, refresh and confirm the edit again. Omit `url` to preserve it on replacement, or send an empty string to clear it. Only HTTPS origins are accepted. Other Strongbox URLs appear blank. Names must be printable, at most 256 UTF-8 bytes, with no empty, `.` or `..` components or surrounding spaces. Ambiguous or unsupported paths are omitted; fix those in Strongbox. Success exits 0; failures exit 1 with an `error` message instead of data.
+
 ## Keep several copies
 
 `creds merge OTHER.kdbx` brings another copy of the same vault, with the same keyfile, into yours. The newest edit of an entry wins and the other version goes to its history. Moves and deletions carry over; an entry edited after it was deleted elsewhere survives. Merging in both directions gives both copies the same entries, and merging again writes nothing. If the other copy has a new keyfile, `creds merge OTHER.kdbx --keyfile OTHER.key` merges it and replaces your keyfile with that one. This tool doesn't transport files. wm³ does, and runs the merge on every member.

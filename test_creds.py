@@ -126,6 +126,21 @@ class Copies(unittest.TestCase):
         self.assertEqual(vault.entries, [])
         self.assertIsNone(vault.find_groups(name='Models', first=True))
 
+    def test_vault_removal_beats_old_copies_even_after_rapid_edits_or_a_move(self):
+        def moved(vault):
+            self.stamp(self.entry(vault, 'One'), 3000, 'LocationChanged')
+        self.edit('a', moved)
+        db = self.root / 'a'
+        for name in ('Models/One', 'Models/Two'):
+            for value in ('first', 'second'):
+                creds.store(db, self.key, name, None, value, replace=True)
+        (self.root / 'b').write_bytes(db.read_bytes())
+        for item in creds.vault_action(db, self.key, {'action': 'list'})['entries']:
+            creds.vault_action(db, self.key, dict(action='remove', name=item['name'], revision=item['revision']))
+        settled = self.settle()
+        self.assertEqual(settled.entries, [])
+        self.assertEqual(len(merge.tombstones(settled)), 2)
+
     def test_moves_renames_and_attachments(self):
         def move(vault):
             entry = self.entry(vault, 'One')
@@ -689,6 +704,87 @@ class Credentials(unittest.TestCase):
         self.assertNotIn(self.token, result.stdout + result.stderr)
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stdout
+
+    def vault(self, action, status=0, **fields):
+        # Tether keeps the input pipe open until creds replies.
+        line = json.dumps(dict(action=action, **fields), ensure_ascii=False).encode() + b'\n'
+        r, w = os.pipe()
+        with os.fdopen(r, 'rb') as reader, os.fdopen(w, 'wb') as writer:
+            writer.write(line)
+            writer.flush()
+            result = subprocess.run([sys.executable, creds.__file__, 'vault'], env=self.env,
+                                    stdin=reader, capture_output=True, timeout=15)
+        self.assertFalse(self.token.encode() in result.stdout + result.stderr)
+        self.assertFalse(result.stderr)
+        self.assertEqual(result.returncode, status)
+        response = json.loads(result.stdout)
+        if status:
+            self.assertEqual(set(response), {'error'})
+            self.assertTrue(response['error'])
+        return response
+
+    def test_vault_add_rotate_and_remove(self):
+        name = 'Tools/Clé'
+        secret = '  ' + self.token + '\nsecond line  '
+        origin = 'https://api.example.org:8443'
+        self.assertEqual(self.vault('add', name=name, secret=secret, url=origin), {'name': name})
+        self.vault('add', name=name, secret='another', status=1)
+        demo, added = self.vault('list')['entries']
+        self.assertEqual(demo, dict(name='Models/Demo', url='https://example.org', ready=True, revision=demo['revision']))
+        self.assertEqual(added, dict(name=name, url=origin, ready=True, revision=added['revision']))
+        old = added['revision']
+        self.vault('replace', name=name, secret='another', revision=demo['revision'], status=1)
+        self.assertEqual(self.vault('replace', name=name, secret='new', revision=old), {'name': name})
+        entry = creds.lookup(creds.open_vault(self.db, self.key), name)
+        self.assertEqual((entry.password, entry.url), ('new', origin))
+        self.assertTrue([item.password for item in entry.history] == [secret])
+        self.vault('remove', name=name, revision=old, status=1)
+        current = self.vault('list')['entries'][1]['revision']
+        self.vault('replace', name=name, revision=current, secret=self.token, url='')
+        updated = self.vault('list')['entries'][1]
+        self.assertEqual(updated['url'], '')
+        self.assertEqual(self.vault('remove', name=name, revision=updated['revision']), {'name': name})
+        self.assertEqual(self.vault('list')['entries'], [demo])
+
+    def test_vault_detects_external_edit_without_timestamp_change(self):
+        item, = self.vault('list')['entries']
+        vault = creds.open_vault(self.db, self.key)
+        entry = creds.lookup(vault, item['name'])
+        entry.password = 'changed elsewhere'
+        vault.save()
+        before = self.db.read_bytes()
+        self.vault('replace', name=item['name'], secret=self.token, revision=item['revision'], status=1)
+        self.vault('remove', name=item['name'], revision=item['revision'], status=1)
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_vault_only_returns_safe_unambiguous_metadata(self):
+        vault = creds.open_vault(self.db, self.key)
+        vault.add_entry(vault.root_group, 'Blank', '', '', url='https://example.org/?token=' + self.token)
+        vault.add_entry(vault.root_group, 'Malformed\nTitle', '', self.token)
+        vault.add_entry(vault.root_group, 'Duplicate', 'a', self.token)
+        vault.add_entry(vault.root_group, 'Duplicate', 'b', self.token)
+        vault.trash_entry(creds.lookup(vault, 'Models/Demo'))
+        vault.save()
+        blank, = self.vault('list')['entries']
+        self.assertEqual(blank, dict(name='Blank', url='', ready=False, revision=blank['revision']))
+        self.vault('add', name='Blank', secret=self.token, status=1)
+
+    def test_vault_rejects_bad_requests_without_echo_or_writes(self):
+        before = self.db.read_bytes()
+        self.vault('add', name='New', secret=self.token, url='https://' + self.token + '@example.org', status=1)
+        self.vault('remove', name='Models/Demo', status=1)
+        for name in ('', 'Bad//Title', 'Bad/../Name', 'Bad/ Name', 'Bad\nName', 'a' * 257):
+            with self.assertRaises(creds.Problem):
+                creds.vault_action(self.db, self.key, dict(action='add', name=name, secret=self.token))
+        for url in ('http://example.org', 'https://example.org:0', 'https://example.org:65536',
+                    'https://example.org/token', 'https://bad..example', 'https://-bad.example'):
+            with self.assertRaises(creds.Problem):
+                creds.vault_action(self.db, self.key, dict(action='add', name='New', secret=self.token, url=url))
+        for payload in ([], {'action': 'list', 'secret': self.token}, dict(action='add', name='New', secret=''),
+                        dict(action='add', name='New', secret=123), dict(action='replace', name='Models/Demo', secret=self.token)):
+            with self.assertRaises(creds.Problem):
+                creds.vault_action(self.db, self.key, payload)
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_exact_lookup_and_child_status(self):
         self.assertEqual(self.cli('search', 'demo'), 'Models/Demo\tready\n')

@@ -3,6 +3,7 @@ import argparse
 from datetime import timedelta
 import fcntl
 import getpass
+import hmac
 import http.client
 import json
 import os
@@ -20,7 +21,7 @@ import warnings
 
 from pykeepass import PyKeePass
 
-from merge import merge, snapshot
+from merge import merge, remove_entry, snapshot
 
 
 class Problem(Exception):
@@ -77,8 +78,16 @@ def ready(vault, name):
     return entry
 
 
+def valid_origin(url):
+    match = re.fullmatch(r'https://([a-zA-Z0-9.-]{1,253})(?::([0-9]{1,5}))?/?', url)
+    if not match or match[2] and not 1 <= int(match[2]) <= 65535:
+        return False
+    return all(re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', label)
+               for label in match[1].split('.'))
+
+
 def origin(url):
-    if not url or not re.fullmatch(r'https://[a-zA-Z0-9.-]+(?::[0-9]+)?/?', url):
+    if not url or not valid_origin(url):
         raise Problem('set the Strongbox URL to an HTTPS origin only (no path or credentials)')
     return urlsplit(url)
 
@@ -160,6 +169,26 @@ def combine(db, key, other, new_key=None):
     print('merged' if changed else 'unchanged')
 
 
+def write_entry(vault, entry, parts, url, password):
+    if entry is None:
+        group = vault.root_group
+        for part in parts[:-1]:
+            # Two members can each create a group before they meet. Use one.
+            groups = [g for g in group.subgroups if g.name == part and g != vault.recyclebin_group]
+            group = min(groups, key=lambda g: str(g.uuid)) if groups else vault.add_group(group, part)
+        vault.add_entry(group, parts[-1], '', password, url=url)
+        return
+    previous = entry.mtime
+    if entry.password:
+        entry.save_history()
+    entry.password = password
+    if url is not None:
+        entry.url = url
+    entry.touch(modify=True)
+    # Times count whole seconds. An edit must be newer than what it replaces.
+    entry.mtime = max(entry.mtime, previous + timedelta(seconds=1))
+
+
 def store(db, key, name, url, password, replace=False):
     parts = name.split('/')
     if any(not p.isprintable() or not p.strip() or p in ('.', '..') for p in parts):
@@ -169,28 +198,98 @@ def store(db, key, name, url, password, replace=False):
 
     def change(vault):
         entry = lookup(vault, name)
-        if entry is None:
-            group = vault.root_group
-            for part in parts[:-1]:
-                # Two members can each create a group before they meet. Use one.
-                groups = [g for g in group.subgroups if g.name == part and g != vault.recyclebin_group]
-                group = min(groups, key=lambda g: str(g.uuid)) if groups else vault.add_group(group, part)
-            vault.add_entry(group, parts[-1], '', password, url=url)
-            return
-        if not password or not replace and (state(entry) != 'pending' or (url and url != entry.url)):
+        if entry is not None and (not password or not replace and (state(entry) != 'pending' or (url and url != entry.url))):
             raise Problem('entry exists; pass --replace to change it, or edit it in Strongbox')
-        previous = entry.mtime
-        if entry.password:
-            entry.save_history()
-        entry.password = password
-        if url:
-            entry.url = url
-        entry.touch(modify=True)
-        # Times count whole seconds. An edit must be newer than what it replaces.
-        entry.mtime = max(entry.mtime, previous + timedelta(seconds=1))
+        write_entry(vault, entry, parts, url or None, password)
 
     rewrite(db, key, change)
     print('ready' if password else 'pending: fill the Password field in Strongbox and save')
+
+
+def valid_name(name):
+    return (name.isprintable() and len(name.encode()) <= 256
+            and all(part not in ('', '.', '..') and part == part.strip() for part in name.split('/')))
+
+
+def revision_key(key):
+    # A plain hash of the entry would allow offline guesses at weak passwords.
+    return hmac.digest(key.read_bytes(), b'creds-vault-revision-v1', 'sha256')
+
+
+def revision(entry, signing_key):
+    # Include UUID, contents and history: Strongbox edits can share a timestamp.
+    return hmac.new(signing_key, entry.dump_xml(), 'sha256').hexdigest()
+
+
+def inventory(vault, signing_key):
+    unique = {}
+    for name, entry in entries(vault):
+        unique[name] = entry if name not in unique else None
+    result = []
+    for name in sorted(unique, key=str.casefold):
+        entry = unique[name]
+        if entry is None or not valid_name(name) or name.split('/') != entry.path:
+            continue
+        url = entry.url or ''
+        result.append(dict(name=name, url=url if valid_origin(url) else '',
+                           ready=state(entry) == 'ready', revision=revision(entry, signing_key)))
+    return result
+
+
+def vault_action(db, key, data):
+    if not isinstance(data, dict) or not all(isinstance(value, str) for value in data.values()):
+        raise Problem('expected a JSON object with string fields')
+    action = data.get('action')
+    fields = {
+        'list': {'action'},
+        'add': {'action', 'name', 'url', 'secret'},
+        'replace': {'action', 'name', 'url', 'secret', 'revision'},
+        'remove': {'action', 'name', 'revision'},
+    }
+    if action not in fields or not data.keys() <= fields[action]:
+        raise Problem('invalid vault action or fields')
+    if action == 'list':
+        return {'entries': inventory(open_vault(db, key), revision_key(key))}
+
+    name, url, password = data.get('name', ''), data.get('url'), data.get('secret')
+    if not valid_name(name):
+        raise Problem('use a printable Group/Title or Title up to 256 bytes without surrounding spaces')
+    if url:
+        origin(url)
+    if action != 'remove' and not password:
+        raise Problem('empty or missing credential')
+    if action != 'add' and not data.get('revision'):
+        raise Problem('missing entry revision')
+
+    def change(vault):
+        entry = lookup(vault, name)
+        if action == 'add':
+            if entry is not None:
+                raise Problem('entry already exists; refresh and use replace')
+        elif entry is None or revision(entry, revision_key(key)) != data['revision']:
+            raise Problem('entry changed; refresh and try again')
+        if action == 'remove':
+            remove_entry(vault, entry)
+        else:
+            write_entry(vault, entry, name.split('/'), url, password)
+
+    rewrite(db, key, change)
+    return {'name': name}
+
+
+def vault_command():
+    try:
+        # The caller keeps stdin open while waiting for the reply.
+        data = json.loads(sys.stdin.buffer.readline().decode('utf-8'))
+        result = vault_action(*paths(), data)
+    except Problem as error:
+        result = {'error': str(error)}
+    except Exception:
+        # Parser and KDBX exceptions can contain the input or decrypted data.
+        result = {'error': 'could not process vault request'}
+    print(json.dumps(result))
+    if 'error' in result:
+        sys.exit(1)
 
 
 def wait_for(db, key, name, timeout):
@@ -634,6 +733,7 @@ def request(entry, method, path, body):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('vault', help='manage entries through one JSON line on stdin (for trusted clients)')
     commands.add_parser('list', help='show group/title and readiness only')
     commands.add_parser('search', help='match group/title, tags or service host').add_argument('query')
     p = commands.add_parser('merge', help='bring in another copy of this vault')
@@ -687,6 +787,8 @@ def main():
         response = _grant(args) if args.action == 'grant' else _exchange('status' if args.action == 'grants' else 'revoke')
         print(response.decode().rstrip('\n'))
         return
+    if args.action == 'vault':
+        return vault_command()
     db, key = paths()
     if args.action == 'wait':
         return wait_for(db, key, args.name, args.timeout)
