@@ -6,10 +6,94 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from pykeepass import create_database, PyKeePass
 
 import fleet_reader
+
+
+class AutomaticTest(unittest.TestCase):
+    item_id = 'a' * 26
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        path = str(Path(temp.name) / 'automatic.kdbx')
+        db = create_database(path, password='synthetic fixture')
+        group = db.add_group(db.root_group, 'Automation')
+
+        def add(title, item_id, copies=1, **override):
+            entry = db.add_entry(group, title, 'alice', 'example', notes='private', force_creation=True)
+            entry.set_custom_property('1Password ID', item_id)
+            entry.set_custom_property('1Password State', 'active')
+            fields = [
+                {'id': 'user', 'purpose': 'USERNAME', 'value': 'alice'},
+                {'id': 'pass', 'purpose': 'PASSWORD', 'value': 'example'},
+                {'id': 'memo', 'purpose': 'NOTES', 'value': 'private'},
+                {'id': 'credential', 'label': 'API Token', 'value': 'token\n',
+                 'section': {'id': 's', 'label': 'Some Section'}},
+                {'id': 'ssh', 'name': 'key', 'label': 'private key', 'value': 'fixture key'},
+                {'id': 'another', 'label': 'key', 'value': 'other'},
+            ]
+            entry.set_custom_property('3 Some Section / API Token', 'token\n')
+            entry.set_custom_property('4 private key', 'fixture key')
+            entry.set_custom_property('5 key', 'other')
+            item = dict(id=item_id, vault={'id': 'source'}, fields=fields,
+                        sections=[{'id': 's', 'name': 'Section'}])
+            item.update(override)
+            for _ in range(copies):
+                entry.add_attachment(db.add_binary(json.dumps(item).encode()), '1password-item.json')
+
+        add('App', cls.item_id)
+        add(cls.item_id, 'shadow', copies=0)
+        add('Missing', 'missing', copies=0)
+        add('Duplicate', 'duplicate', copies=2)
+        add('Wrong', 'wrong', vault={'id': 'other'})
+        add('Inactive', 'inactive', state='archived')
+        add('Trashed', 'trashed', trashed=True)
+        add('Null', 'null', state=None)
+        add('Mismatch', 'mismatch', id='other')
+        add('Repeated', 'repeated', fields=[
+            {'id': 'first', 'purpose': 'PASSWORD', 'value': 'example'},
+            {'id': 'second', 'purpose': 'PASSWORD', 'value': 'different'},
+        ])
+        add('Same', 'one')
+        add('Same', 'two')
+        db.save()
+        cls.db = PyKeePass(path, password='synthetic fixture')
+
+    def query(self, ref, **extra):
+        request = {'op': 'read', 'ref': ref, 'automatic': 'source', **extra}
+        with patch.object(fleet_reader, '_open_snapshot', return_value=self.db):
+            return fleet_reader._query(json.dumps(request).encode())
+
+    def test_aliases_and_exact_export_keys(self):
+        for name in ('credential', 's/credential', 'Some Section/API Token', 'Section/API Token'):
+            self.assertEqual(self.query('op://Automation/App/' + name), b'token\n')
+        prefix = 'op://Automation/' + self.item_id + '/'
+        self.assertEqual(self.query(prefix + 'username'), b'alice')
+        self.assertEqual(self.query(prefix + 'password'), b'example')
+        self.assertEqual(self.query(prefix + 'private key'), b'fixture key')
+        self.assertEqual(self.query('backup://Automation/id:' + self.item_id +
+                                    '/3 Some Section / API Token'), b'token\n')
+
+    def test_fail_closed(self):
+        for title in ('Missing', 'Duplicate', 'Wrong', 'Inactive', 'Trashed', 'Null', 'Mismatch', 'Same'):
+            for scheme in ('op', 'backup'):
+                with self.subTest(title=title, scheme=scheme), self.assertRaises(ValueError):
+                    self.query(f'{scheme}://Automation/{title}/password')
+        for path in ('Repeated/second', 'App/key', 'App/notes', 'App/memo', 'App/1password-item.json',
+                     'App/1Password ID', 'App/Other/credential', 'App//password', 'App/a/b/c'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.query('op://Automation/' + path)
+        with self.assertRaises(ValueError):
+            self.query('backup://Automation/App/credential')
+        with self.assertRaises(ValueError):
+            self.query('op://Automation/App/password', automatic='other')
+        with self.assertRaises(ValueError):
+            self.query('op://Automation/App/password', allowed=['backup://Automation/id:one'])
 
 
 class SnapshotTest(unittest.TestCase):

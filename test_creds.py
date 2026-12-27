@@ -256,6 +256,67 @@ sys.exit({status})
         self.assertEqual(child['KEY'], ' synthetic key ')
         self.assertNotIn('OP_CONNECT_TOKEN', child)
 
+    def test_broker_aliases_preserve_the_literal_reference_and_use_only_the_socket(self):
+        (self.config / 'broker-vault').write_text('Automation\n')
+        (self.config / 'fleet-ssh').write_text('reader@example.org\n')
+        os.environ.update(OP_CONNECT_HOST='https://connect.example.org', OP_CONNECT_TOKEN='synthetic')
+        section = 'op://Automation/My Item/Some Section/API Token'
+        prefix = 'op://Automation/'
+        suffix = '/password'
+        boundary = prefix + 'é' * ((200 - len(prefix + suffix)) // 2) + 'x' + suffix
+        backup = 'backup://Automation/id:abc/password'
+        requests = self.serve(b'one', b'two', b'three')
+        with patch.object(subprocess, 'run') as invoke:
+            self.cli('FIRST=' + section, 'SECOND=' + boundary, 'THIRD=' + backup)
+            invoke.assert_not_called()
+        self.assertEqual(requests.result(), [{'op': 'read', 'ref': ref} for ref in (section, boundary, backup)])
+        child = self.execute.call_args.args[2]
+        self.assertEqual((child['FIRST'], child['SECOND'], child['THIRD']), ('one', 'two', 'three'))
+        self.assertNotIn('OP_CONNECT_TOKEN', child)
+
+    def test_broker_selector_is_exclusive_even_if_connect_would_work(self):
+        self.op()
+        selector = self.config / 'broker-vault'
+        with patch.object(subprocess, 'run') as invoke, patch.object(creds, '_exchange') as exchange:
+            for name in ('Automation', 'Other', '', 'Automation\nOther', ' Automation', 'Automation/Bad'):
+                selector.write_text(name)
+                with self.subTest(name=name), self.assertRaises(creds.Problem):
+                    self.cli('KEY=op://Automation/My Item/password')
+            selector.unlink()
+            selector.symlink_to(self.root / 'missing')
+            with self.assertRaises(creds.Problem):
+                self.cli('KEY=op://Automation/My Item/password')
+            invoke.assert_not_called()
+            exchange.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_broker_validates_entire_batch_before_any_read(self):
+        (self.config / 'broker-vault').write_text('Automation')
+        with patch.object(creds, 'paths') as local, patch.object(creds, '_exchange') as exchange, \
+                patch.object(subprocess, 'run') as invoke:
+            for bad in ('automation/a/b', 'Automation2/a/b', 'Automation/x', 'Automation//password',
+                        'Automation/x/ /field', 'Automation/x/section/', 'Automation/x/y/z/w',
+                        'Automation/x\n/y', 'Automation/"x"/y', 'Automation/x\\y/z', 'Automation/x/\ufffd',
+                        'Automation/' + 'é' * 90 + '/password'):
+                with self.subTest(bad=bad), self.assertRaises(creds.Problem):
+                    self.cli('LOCAL=Demo', 'FIRST=op://Automation/My Item/password',
+                             'BACKUP=backup://Team/id:abc/password', 'LAST=op://' + bad)
+            local.assert_not_called()
+            exchange.assert_not_called()
+            invoke.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_broker_denial_never_tries_connect(self):
+        (self.config / 'broker-vault').write_text('Automation')
+        os.environ.update(OP_CONNECT_HOST='https://connect.example.org', OP_CONNECT_TOKEN='synthetic')
+        requests = self.serve(b'')
+        ref = 'op://Automation/My Item/password'
+        with patch.object(subprocess, 'run') as invoke, self.assertRaises(creds.Problem):
+            self.cli('KEY=' + ref)
+        self.assertEqual(requests.result(), [{'op': 'read', 'ref': ref}])
+        invoke.assert_not_called()
+        self.execute.assert_not_called()
+
     def test_no_desktop_login_or_unconfigured_vault(self):
         ref = 'KEY=op://Automation/My Item/password'
         vault = self.config / 'connect-vault'
@@ -356,6 +417,19 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
                 self.assertEqual('256' in message, reply == b'-SIZE')
                 peer.sendall.assert_called_once()
 
+    def test_only_exact_auto_grant_refusal_directs_to_automatic_reads(self):
+        for reply in (b'-AUTO', b'-AUT', b'-AUTO!', b'-FAIL'):
+            with self.subTest(reply=reply), patch.object(socket, 'socket') as sock:
+                peer = sock.return_value.__enter__.return_value
+                peer.recv.side_effect = [reply, b'']
+                with self.assertRaises(creds.Problem) as caught:
+                    self.control('grant', 'backup://Automation/id:abc', 'backup://Team/id:def',
+                                 '--reason', 'Check staging')
+                message = str(caught.exception)
+                self.assertEqual('read automatic vault items directly' in message, reply == b'-AUTO')
+                self.assertEqual('protected items only' in message, reply == b'-AUTO')
+                peer.sendall.assert_called_once()
+
     def test_unverified_session_is_not_a_denial_or_an_empty_grant_list(self):
         with patch.object(socket, 'socket') as sock:
             client = sock.return_value.__enter__.return_value
@@ -413,10 +487,11 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
 
     def test_validate_every_assignment_before_any_read(self):
         self.op()
-        with patch.object(creds, '_approved_read') as approve, patch.object(creds, '_op_read') as connect:
+        with patch.object(creds, '_broker_read') as approve, patch.object(creds, '_op_read') as connect:
             for bad in ('A=Demo', '1bad=Demo', 'B=', 'B', 'B=op://Private/x/y', 'B=op://Automation/x',
                         'B=other://Team/token', 'B=op://Automation2/x/y',
                         'B=backup://Home/title', 'B=backup://Home//password', 'B=backup://Home/x\n/y',
+                        'B=backup://Home/id:/field', 'B=backup://Home/id:not valid/field',
                         'B=backup://Home/"x"/y', 'B=backup://Home/x\\y/z', 'B=backup://Home/' + 'é' * 100 + '/z'):
                 with self.subTest(bad=bad), self.assertRaises(creds.Problem):
                     self.cli('A=backup://Home/x/y', 'C=op://Automation/x/y', bad)

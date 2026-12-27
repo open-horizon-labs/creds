@@ -201,6 +201,7 @@ func (s grantScope) phoneMessage() (string, string, error) {
 type grantSession struct {
 	dir     string
 	owner   agentIdentity
+	policy  vaultPolicy
 	alive   func() bool
 	now     func() (int64, error)
 	read    func(context.Context, readerQuery) ([]byte, error)
@@ -252,7 +253,7 @@ func (s grantSession) store(m leases) error {
 
 // A review holds a socket while omp loads the catalog on another connection.
 // Serialize actual reader, grant and phone operations, never the open question.
-func (s grantSession) handleLocked(ctx context.Context, dir string, r credentialRequest) ([]byte, error) {
+func (s grantSession) handleLocked(ctx context.Context, dir string, r credentialRequest, loadPolicy func() (vaultPolicy, error)) ([]byte, error) {
 	lock, err := os.Open(dir)
 	if err != nil {
 		return nil, err
@@ -264,15 +265,25 @@ func (s grantSession) handleLocked(ctx context.Context, dir string, r credential
 	if ctx.Err() != nil || !s.alive() {
 		return nil, errSession
 	}
+	if r.Op != "revoke" {
+		s.policy, err = loadPolicy()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return s.handle(ctx, r)
 }
 
 func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, error) {
 	denied := errors.New("credential request not authorized")
 	if r.Op == "catalog" {
-		return s.read(ctx, readerQuery{Op: "catalog"})
+		data, err := s.read(ctx, readerQuery{Op: "catalog"})
+		if err != nil {
+			return nil, err
+		}
+		return s.policy.catalog(data)
 	}
-	if !s.alive() {
+	if ctx.Err() != nil || s.owner.Session == "" || !s.alive() {
 		return nil, denied
 	}
 	if r.Op == "revoke" {
@@ -281,6 +292,30 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 		}
 		return []byte("Revoked all grants for " + s.owner.String()), nil
 	}
+	var vault string
+	switch r.Op {
+	case "read":
+		vault = readVault(r.Ref)
+		if id := s.policy.Automatic[vault]; id != "" {
+			return s.readSecret(ctx, readerQuery{Op: "read", Ref: r.Ref, Automatic: id}, nil)
+		}
+		if !s.policy.protected(vault) || !strings.HasPrefix(r.Ref, "backup://") {
+			return nil, denied
+		}
+	case "grant":
+		if len(r.Items) == 0 || len(r.Items) > 32 || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || r.Method != "phone" {
+			return nil, denied
+		}
+		for _, item := range r.Items {
+			name := backupVault(item)
+			if s.policy.Automatic[name] != "" {
+				return nil, errAutomatic
+			}
+			if !s.policy.protected(name) {
+				return nil, denied
+			}
+		}
+	}
 	now, err := s.now()
 	if err != nil {
 		return nil, err
@@ -288,6 +323,12 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 	m, err := s.load(now)
 	if err != nil {
 		return nil, err
+	}
+	for ref := range m {
+		name := backupVault(ref)
+		if !s.policy.protected(name) || (r.Op == "read" && name != vault) {
+			delete(m, ref)
+		}
 	}
 	switch r.Op {
 	case "status":
@@ -298,9 +339,6 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 		sort.Strings(lines)
 		return []byte(fmt.Sprintf("%s: %d active grants\n%s", s.owner, len(m), strings.Join(lines, "\n"))), nil
 	case "grant":
-		if len(r.Items) == 0 || len(r.Items) > 32 || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || r.Method != "phone" {
-			return nil, denied
-		}
 		data, err := s.read(ctx, readerQuery{Op: "catalog"})
 		if err != nil || len(data) > maxCatalog {
 			return nil, denied
@@ -330,18 +368,26 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 		}
 		return []byte(fmt.Sprintf("Granted %d items to %s for %d minutes", len(scope.Refs), s.owner, scope.Minutes)), nil
 	case "read":
-		if len(m) == 0 || !validText(r.Ref, 200) || !strings.HasPrefix(r.Ref, "backup://") {
+		if len(m) == 0 {
 			return nil, denied
 		}
-		q := readerQuery{Op: "read", Ref: r.Ref}
+		q := readerQuery{Op: "read", Ref: r.Ref, Allowed: make([]string, 0, len(m))}
 		for id := range m {
 			q.Allowed = append(q.Allowed, id)
 		}
-		data, err := s.read(ctx, q)
-		if err != nil || len(data) == 0 || len(data) > maxSecret || ctx.Err() != nil || !s.alive() {
-			clear(data)
-			return nil, denied
-		}
+		return s.readSecret(ctx, q, m)
+	}
+	return nil, denied
+}
+
+func (s grantSession) readSecret(ctx context.Context, q readerQuery, grants leases) ([]byte, error) {
+	denied := errors.New("credential request not authorized")
+	data, err := s.read(ctx, q)
+	if err != nil || len(data) == 0 || len(data) > maxSecret || ctx.Err() != nil || !s.alive() {
+		clear(data)
+		return nil, denied
+	}
+	if len(grants) != 0 {
 		end, err := s.now()
 		if err != nil {
 			clear(data)
@@ -349,13 +395,12 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 		}
 		// The reader does not disclose which alias matched. Fail closed if any
 		// authorization in that lookup expired while unlocking the snapshot.
-		for _, l := range m {
+		for _, l := range grants {
 			if l.Until <= end {
 				clear(data)
 				return nil, denied
 			}
 		}
-		return data, nil
 	}
-	return nil, denied
+	return data, nil
 }

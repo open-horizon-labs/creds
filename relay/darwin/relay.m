@@ -144,7 +144,7 @@ static BOOL exchange(int queue, NSData *json, NSMutableData *reply, size_t limit
                 uint32_t length;
                 const uint8_t *header = reply.bytes;
                 // A fixed pre-dispatch refusal has no body. Still require EOF.
-                if (grant && !memcmp(header, "-SIZE", 5)) continue;
+                if (grant && (!memcmp(header, "-SIZE", 5) || !memcmp(header, "-AUTO", 5))) continue;
                 memcpy(&length, header + 1, sizeof(length));
                 length = ntohl(length);
                 if (header[0] != '+' || !length || length > limit) goto deny;

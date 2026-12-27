@@ -40,7 +40,7 @@ func (e relayEnvelope) valid() bool {
 	case "remind":
 		return chatID.MatchString(r.Ref)
 	case "read":
-		return validText(r.Ref, 200) && strings.HasPrefix(r.Ref, "backup://")
+		return readVault(r.Ref) != ""
 	case "grant":
 		if r.Method != "phone" || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || len(r.Items) == 0 || len(r.Items) > 32 {
 			return false
@@ -142,7 +142,7 @@ func exchangeRelay(cmd *exec.Cmd, p credentialPeer, limit int) ([]byte, error) {
 		connected <- ok
 	}()
 	data, err := readRelayFrame(out, limit)
-	if err != nil && err != errPhoneSize {
+	if err != nil && err != errPhoneSize && err != errAutomatic {
 		cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
@@ -160,11 +160,14 @@ func readRelayFrame(r io.Reader, limit int) ([]byte, error) {
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, errRelay
 	}
-	if string(header[:]) == sizeRefusal {
-		if _, err := io.ReadFull(r, header[:1]); err == io.EOF {
-			return nil, errPhoneSize
+	if frame := string(header[:]); frame == sizeRefusal || frame == automaticRefusal {
+		if _, err := io.ReadFull(r, header[:1]); err != io.EOF {
+			return nil, errRelay
 		}
-		return nil, errRelay
+		if frame == automaticRefusal {
+			return nil, errAutomatic
+		}
+		return nil, errPhoneSize
 	}
 	if header[0] != '+' {
 		return nil, errRelay
