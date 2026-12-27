@@ -48,7 +48,21 @@ func approveGrant(ctx context.Context, name string, scope grantScope) error {
 	}
 	cmd := flux(ctx, "request", name)
 	cmd.Stdin = bytes.NewReader(payload)
-	return cmd.Run()
+	return approvalResult(cmd.Run())
+}
+
+func approvalResult(err error) error {
+	if exit, ok := err.(*exec.ExitError); ok {
+		switch exit.ExitCode() {
+		case 70:
+			return errWake
+		case 71:
+			return errDeny
+		case 72:
+			return errTime
+		}
+	}
+	return err
 }
 
 func reviewAlert(ctx context.Context, name, id string) error {

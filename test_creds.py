@@ -1,3 +1,4 @@
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
@@ -264,7 +265,7 @@ sys.exit({status})
         prefix = 'op://Automation/'
         suffix = '/password'
         boundary = prefix + 'é' * ((200 - len(prefix + suffix)) // 2) + 'x' + suffix
-        backup = 'backup://Automation/id:abc/password'
+        backup = 'backup://Automation/id:abc/3 API / Token'
         requests = self.serve(b'one', b'two', b'three')
         with patch.object(subprocess, 'run') as invoke:
             self.cli('FIRST=' + section, 'SECOND=' + boundary, 'THIRD=' + backup)
@@ -305,6 +306,40 @@ sys.exit({status})
             exchange.assert_not_called()
             invoke.assert_not_called()
         self.execute.assert_not_called()
+
+    def test_ssh_metadata_reads_only_public_fields_and_skips_protected_duplicates(self):
+        (self.config / 'broker-vault').write_text('Automation')
+        def public(byte):
+            blob = b'\0\0\0\x0bssh-ed25519\0\0\0\x20' + byte * 32
+            return (b'ssh-ed25519 ' + base64.b64encode(blob) + b' untrusted comment',
+                    'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('='))
+        first, fingerprint = public(b'a')
+        other, _ = public(b'b')
+        refs = ['backup://Automation/id:a', 'backup://Human/id:a', 'backup://Automation/id:b']
+        rows = [{'ref': ref, 'title': 'Same title', 'fields': ['0 public key', '2 private key']} for ref in refs]
+        catalog = json.dumps(rows).encode()
+        requests = self.serve(catalog, first, other, catalog, first, first, catalog, other, other,
+                              catalog, first, catalog, other, catalog, first)
+        self.assertEqual(json.loads(self.control('ssh-key', fingerprint)),
+                         {'reference': refs[0] + '/2 private key', 'fingerprint': fingerprint, 'access': 'automatic'})
+        with self.assertRaisesRegex(creds.Problem, 'multiple automatic'):
+            self.control('ssh-key', fingerprint)
+        with self.assertRaisesRegex(creds.Problem, 'no matching'):
+            self.control('ssh-key', fingerprint)
+        pin = {'fingerprint': fingerprint, 'item': refs[2]}
+        (self.config / 'ssh-keys.json').write_text(json.dumps({'deploy@worker': pin}))
+        self.assertEqual(json.loads(self.control('ssh-key', 'deploy@worker'))['reference'], refs[2] + '/2 private key')
+        with self.assertRaisesRegex(creds.Problem, 'fingerprint changed'):
+            self.control('ssh-key', 'deploy@worker')
+        self.assertEqual(json.loads(self.control('ssh-key', fingerprint))['reference'], refs[2] + '/2 private key')
+        self.assertEqual(requests.result(), [{'op': 'catalog'},
+                                             {'op': 'read', 'ref': refs[0] + '/0 public key'},
+                                             {'op': 'read', 'ref': refs[2] + '/0 public key'}] * 3 +
+                         [{'op': 'catalog'}, {'op': 'read', 'ref': refs[2] + '/0 public key'}] * 3)
+        pin['item'] = refs[1]
+        (self.config / 'ssh-keys.json').write_text(json.dumps({'deploy@worker': pin}))
+        with self.assertRaisesRegex(creds.Problem, 'invalid SSH pin'):
+            self.control('ssh-key', 'deploy@worker')
 
     def test_broker_denial_never_tries_connect(self):
         (self.config / 'broker-vault').write_text('Automation')
@@ -390,6 +425,81 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
                         creds._catalog('')
             self.assertEqual(out.getvalue(), '')
 
+    def test_preflight_only_returns_exact_rows_in_request_order(self):
+        item, other = 'backup://Team/id:abc', 'backup://Team/id:abcd'
+        rows = [{'ref': ref, 'title': 'Example', 'fields': ['password', '3 API / Token'], 'value': 'private'}
+                for ref in (item, other, 'backup://Team/id:xyz')]
+        requests = self.serve(json.dumps(rows).encode())
+        self.assertEqual(self.control('preflight', '--', other, item),
+                         f'{other}\tExample\tpassword\t3 API / Token\n{item}\tExample\tpassword\t3 API / Token\n')
+        self.assertEqual(requests.result(), [{'op': 'catalog'}])
+
+    def test_preflight_rejects_bad_scope_before_contacting_broker(self):
+        item = 'backup://Team/id:abc'
+        config = self.config / 'broker-vault'
+        config.write_text('Automation\n')
+        with patch.object(creds, '_exchange') as broker:
+            for args, code in (([], 'INVALID'), ([item] * 33, 'INVALID'), ([item, item], 'DUPLICATE'),
+                               ([item + '/password'], 'INVALID'), (['backup://Team/Title'], 'INVALID'),
+                               (['--private'], 'INVALID'), ([item, 'backup://Automation/id:abc'], 'AUTO')):
+                with self.subTest(args=args), self.assertRaisesRegex(creds.Problem, '^preflight: ' + code + ':'):
+                    self.control('preflight', '--', *args)
+            config.write_text('private\ninvalid')
+            with self.assertRaisesRegex(creds.Problem, '^preflight: CONFIG:'):
+                self.control('preflight', '--', item)
+            broker.assert_not_called()
+
+    def test_preflight_no_partial_or_untrusted_output_on_failure(self):
+        item = 'backup://Team/id:abc'
+        row = {'ref': item, 'title': 'private', 'fields': ['password']}
+        for rows, code in (([row], 'UNKNOWN'), ([row, row], 'CATALOG'), ([row, None], 'CATALOG')):
+            with self.subTest(rows=rows), patch.object(sys, 'stdout', io.StringIO()) as out, \
+                    patch.object(creds, '_exchange', return_value=json.dumps(rows).encode()), \
+                    patch.object(sys, 'argv', ['creds', 'preflight', '--', item, 'backup://Team/id:ABC']):
+                with self.assertRaisesRegex(creds.Problem, '^preflight: ' + code + ':') as caught:
+                    creds.main()
+                self.assertNotIn('private', str(caught.exception))
+                self.assertNotIn(item, str(caught.exception))
+                self.assertEqual(out.getvalue(), '')
+
+    def test_unverified_title_never_advises_approval(self):
+        with patch.object(socket, 'socket') as sock:
+            peer = sock.return_value.__enter__.return_value
+            peer.recv.side_effect = [b'-NEED', b'']
+            with self.assertRaisesRegex(creds.Problem, 'protected item.*Do not request') as caught:
+                self.cli('TOKEN=backup://Team/Shared Title/password')
+            self.assertNotIn('entitlement_request', str(caught.exception))
+            peer.sendall.assert_called_once()
+
+    def test_failed_read_checks_one_catalog_without_retry_or_value_disclosure(self):
+        item = 'backup://Team/id:privateID'
+        for refusal in (b'-NEED', b'-FLDS'):
+            for fields, expected in ((['3 API / Token'], '"3 API / Token"'),
+                                     (['3 API / Token', '12 API / Token'], 'Field not found'),
+                                     (['3 API / token'], 'Field not found'),
+                                     (['API / Token'], 'review and request' if refusal == b'-NEED' else 'Exact lookup'),
+                                     ([], 'Item not found'), (None, 'Cannot verify')):
+                rows = [{'ref': item, 'fields': fields, 'title': 'privateTitle', 'value': 'privateValue'}]
+                catalog = self.frame(json.dumps(rows if fields else []).encode()) if fields is not None else b'-FAIL'
+                with self.subTest(refusal=refusal, fields=fields), patch.object(socket, 'socket') as sock:
+                    peer = sock.return_value.__enter__.return_value
+                    peer.recv.side_effect = [refusal, b'', catalog, b'']
+                    ref = item + '/API / Token'
+                    with self.assertRaises(creds.Problem) as caught:
+                        self.cli('TOKEN=' + ref)
+                    message = str(caught.exception)
+                    self.assertIn(expected, message)
+                    self.assertNotIn('private', message)
+                    if expected != 'review and request':
+                        self.assertNotIn('entitlement_request', message)
+                    if expected.startswith('"'):
+                        self.assertIn('untrusted', message)
+                    else:
+                        self.assertNotIn('3 API', message)
+                    self.assertEqual([json.loads(call.args[0]) for call in peer.sendall.call_args_list],
+                                     [{'op': 'read', 'ref': ref}, {'op': 'catalog'}])
+        self.execute.assert_not_called()
+
     def test_grant_scope_and_controls(self):
         requests = self.serve(b'granted\n', b'active', b'revoked', b'approved')
         items = ['backup://Team/id:ab_c', 'backup://Home/My Account']
@@ -429,6 +539,34 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
                 self.assertEqual('read automatic vault items directly' in message, reply == b'-AUTO')
                 self.assertEqual('protected items only' in message, reply == b'-AUTO')
                 peer.sendall.assert_called_once()
+
+    def test_refusal_guidance_requires_exact_frame_and_operation(self):
+        for operation, frame, guidance in (
+            ('read', b'-FLDS', 'numeric prefixes'),
+            ('read', b'-NEED', 'review and request the exact item now'),
+            ('grant', b'-PREP', 'Not sent to Flux'),
+            ('grant', b'-WAKE', 'could not connect'),
+            ('grant', b'-DENY', 'explicitly denied'),
+            ('grant', b'-TIME', 'approval timed out'),
+        ):
+            other = 'grant' if operation == 'read' else 'read'
+            for op, reply in ((operation, frame), (operation, frame + b'!'), (other, frame)):
+                with self.subTest(op=op, reply=reply), patch.object(socket, 'socket') as sock:
+                    peer = sock.return_value.__enter__.return_value
+                    check_catalog = op == operation == 'read' and reply == frame
+                    replies = [reply[:3], reply[3:], b'']
+                    if check_catalog:
+                        replies.extend([self.frame(b'[{"ref":"backup://Team/id:abc","title":"Example",'
+                                                   b'"fields":["password"]}]'), b''])
+                    peer.recv.side_effect = replies
+                    expected = guidance if op == operation and reply == frame else 'outcome unknown'
+                    with self.assertRaisesRegex(creds.Problem, expected):
+                        if op == 'read':
+                            self.cli('TOKEN=backup://Team/id:abc/password')
+                        else:
+                            self.control('grant', 'backup://Team/id:abc', '--reason', 'Check staging')
+                    self.assertEqual(peer.sendall.call_count, 2 if check_catalog else 1)
+        self.execute.assert_not_called()
 
     def test_unverified_session_is_not_a_denial_or_an_empty_grant_list(self):
         with patch.object(socket, 'socket') as sock:

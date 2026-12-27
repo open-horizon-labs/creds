@@ -142,11 +142,13 @@ func exchangeRelay(cmd *exec.Cmd, p credentialPeer, limit int) ([]byte, error) {
 		connected <- ok
 	}()
 	data, err := readRelayFrame(out, limit)
-	if err != nil && err != errPhoneSize && err != errAutomatic {
+	if err == errRelay {
 		cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
-	if !<-connected || waitErr != nil {
+	// An exact refusal releases nothing. Only a positive reply requires
+	// the transport to have exited successfully.
+	if !<-connected || (err == nil && waitErr != nil) {
 		clear(data)
 		return nil, errRelay
 	}
@@ -160,16 +162,15 @@ func readRelayFrame(r io.Reader, limit int) ([]byte, error) {
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, errRelay
 	}
-	if frame := string(header[:]); frame == sizeRefusal || frame == automaticRefusal {
-		if _, err := io.ReadFull(r, header[:1]); err != io.EOF {
-			return nil, errRelay
-		}
-		if frame == automaticRefusal {
-			return nil, errAutomatic
-		}
-		return nil, errPhoneSize
-	}
 	if header[0] != '+' {
+		for _, refusal := range refusals {
+			if string(header[:]) == refusal.frame {
+				if _, err := io.ReadFull(r, header[:1]); err == io.EOF {
+					return nil, refusal.err
+				}
+				break
+			}
+		}
 		return nil, errRelay
 	}
 	n := binary.BigEndian.Uint32(header[1:])

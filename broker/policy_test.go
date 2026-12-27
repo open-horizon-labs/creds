@@ -87,7 +87,7 @@ func TestBrokerVaultPolicy(t *testing.T) {
 	grant := requestGrant()
 	for _, items := range [][]string{{"backup://Automation/Shared"}, {"backup://Team/Shared", "backup://Automation/id:x"}, {"backup://Team/Shared", "backup://Hidden/id:x"}} {
 		grant.Items = items
-		if _, err := run(grant); err == nil || prompts != 0 || calls != 1 || (strings.Contains(items[len(items)-1], "Automation") && grantRefusal("grant", err) != "-AUTO") {
+		if _, err := run(grant); err == nil || prompts != 0 || calls != 1 || (strings.Contains(items[len(items)-1], "Automation") && refusalFrame("grant", err) != "-AUTO") {
 			t.Fatal("unsafe grant dispatch or refusal", items, err)
 		}
 	}

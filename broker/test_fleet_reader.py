@@ -69,6 +69,19 @@ class AutomaticTest(unittest.TestCase):
         with patch.object(fleet_reader, '_open_snapshot', return_value=self.db):
             return fleet_reader._query(json.dumps(request).encode())
 
+    def test_missing_field_is_not_a_missing_grant(self):
+        ref = 'backup://Automation/id:' + self.item_id
+        with self.assertRaises(fleet_reader.FieldUnavailable):
+            self.query(ref + '/private key')
+        self.assertEqual(self.query(ref + '/4 private key'), b'fixture key')
+        with self.assertRaises(fleet_reader.FieldUnavailable):
+            self.query('op://Automation/App/key')
+        for read in (lambda: self.query(ref + '/private key', automatic='wrong'),
+                     lambda: fleet_reader._secret(self.db, ref + '/private key', ['backup://Automation/id:other'])):
+            with self.assertRaises(ValueError) as caught:
+                read()
+            self.assertNotIsInstance(caught.exception, fleet_reader.FieldUnavailable)
+
     def test_aliases_and_exact_export_keys(self):
         for name in ('credential', 's/credential', 'Some Section/API Token', 'Section/API Token'):
             self.assertEqual(self.query('op://Automation/App/' + name), b'token\n')

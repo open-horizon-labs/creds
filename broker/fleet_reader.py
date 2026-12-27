@@ -113,6 +113,10 @@ def _exported_keys(item, section, wanted):
             yield f'{index} {label}'
 
 
+class FieldUnavailable(ValueError):
+    """The item was authorized but no single eligible field matched."""
+
+
 class _Vault:
     def __init__(self, group):
         self.prefix = f'backup://{group.name}/'
@@ -158,6 +162,13 @@ class _Vault:
                 if len(data) <= _MAX_SECRET:
                     yield key, data
 
+    def _read_field(self, entry, selector, key):
+        values = self._fields(entry, selector, key)
+        match = next(values, None)
+        if match is None or next(values, None) is not None:
+            raise FieldUnavailable
+        return match[1]
+
     def catalog(self):
         for item_id in self.items:
             entry = self._item(item_id)
@@ -201,9 +212,11 @@ class _Vault:
             raise ValueError
         item = _source(entry, automatic)
         section = parts[1] if len(parts) == 3 else None
-        key, = _exported_keys(item, section, wanted)
-        (_, data), = self._fields(entry, 'id:' + item_id, key)
-        return data
+        keys = _exported_keys(item, section, wanted)
+        key = next(keys, None)
+        if key is None or next(keys, None) is not None:
+            raise FieldUnavailable
+        return self._read_field(entry, 'id:' + item_id, key)
 
     def secret(self, path, allowed, automatic=None):
         if path.startswith('id:'):
@@ -222,8 +235,7 @@ class _Vault:
             _source(entry, automatic)
         elif self.prefix + selector not in allowed:
             raise ValueError
-        (_, data), = self._fields(entry, selector, key)
-        return data
+        return self._read_field(entry, selector, key)
 
 
 def _catalog(db):
@@ -302,6 +314,8 @@ def main():
         data = _query(sys.stdin.buffer.read(_MAX_REQUEST + 1))
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
+    except FieldUnavailable:
+        return 73
     except Exception:
         # The verifier only needs failure status. Library exceptions may contain secrets.
         return 1
