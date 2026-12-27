@@ -1,0 +1,330 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"unicode"
+
+	"golang.org/x/sys/unix"
+)
+
+type agentIdentity struct {
+	UID, PID int
+	Start    uint64
+	Name     string
+	Session  string
+}
+
+func (a agentIdentity) String() string { return fmt.Sprintf("%s#%d@%.12s", a.Name, a.PID, a.Session) }
+
+// A client cannot choose its agent by claiming a name or a session variable.
+// A copied name in another process still has a different PID and start time.
+func agentForPeer(pid, uid int, entering bool) (agentIdentity, uint64, error) {
+	var peerStart uint64
+	var child int
+	for depth := 0; depth < 64 && pid > 1; depth++ {
+		path := "/proc/" + strconv.Itoa(pid)
+		st, err := os.Stat(path)
+		if err != nil || st.Sys().(*syscall.Stat_t).Uid != uint32(uid) {
+			break
+		}
+		b, err := os.ReadFile(path + "/stat")
+		if err != nil {
+			break
+		}
+		name, parent, start, err := parseProcessStat(string(b))
+		if err != nil {
+			break
+		}
+		if depth == 0 {
+			peerStart = start
+		}
+		switch name {
+		case "omp", "codex", "pi":
+			agent := agentIdentity{UID: uid, PID: pid, Start: start, Name: name}
+			agent.Session, err = sessionForChild(agent, child, entering)
+			return agent, peerStart, err
+		}
+		child, pid = pid, parent
+	}
+	return agentIdentity{}, 0, errors.New("no live agent ancestor for credential request")
+}
+
+func parseProcessStat(line string) (string, int, uint64, error) {
+	// comm can contain spaces, newlines and closing parentheses.
+	i, j := strings.IndexByte(line, '('), strings.LastIndexByte(line, ')')
+	if i >= 0 && j > i {
+		fields := strings.Fields(line[j+1:])
+		if len(fields) >= 20 {
+			parent, pe := strconv.Atoi(fields[1])
+			start, se := strconv.ParseUint(fields[19], 10, 64)
+			if pe == nil && se == nil && start != 0 {
+				return line[i+1 : j], parent, start, nil
+			}
+		}
+	}
+	return "", 0, 0, errors.New("invalid process record")
+}
+
+// CLOCK_BOOTTIME includes suspended time. /run is cleared at reboot.
+func bootSeconds() (int64, error) {
+	var ts unix.Timespec
+	err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts)
+	return ts.Sec, err
+}
+
+type catalogItem struct {
+	Ref    string   `json:"ref"`
+	Title  string   `json:"title"`
+	Fields []string `json:"fields"`
+}
+
+type grantScope struct {
+	Agent        agentIdentity
+	Worker       string `json:",omitempty"`
+	Boot         string `json:",omitempty"`
+	Refs, Labels []string
+	Fields       [][]string
+	Reason       string
+	Minutes      int
+}
+
+func validText(s string, max int) bool {
+	return len(s) <= max && strings.TrimSpace(s) != "" && strings.IndexFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) < 0
+}
+
+func resolveScope(agent agentIdentity, req credentialRequest, data []byte) (grantScope, error) {
+	scope := grantScope{Agent: agent, Minutes: req.Minutes, Reason: req.Reason}
+	var catalog []catalogItem
+	if json.Unmarshal(data, &catalog) != nil {
+		return scope, errors.New("invalid catalog")
+	}
+	seen := make(map[string]bool)
+	for _, wanted := range req.Items {
+		var found, label string
+		var fields []string
+		for _, item := range catalog {
+			vault, id, ok := strings.Cut(strings.TrimPrefix(item.Ref, "backup://"), "/")
+			if !ok || !strings.HasPrefix(id, "id:") || !strings.HasPrefix(item.Ref, "backup://") {
+				continue
+			}
+			byTitle := "backup://" + vault + "/" + item.Title
+			if wanted != item.Ref && (wanted != byTitle || strings.HasPrefix(item.Title, "id:")) {
+				continue
+			}
+			if found != "" || !validText(item.Ref, 200) || !validText(item.Title, 512) {
+				return scope, errors.New("ambiguous or invalid catalog item")
+			}
+			found = item.Ref
+			fields = item.Fields
+			label = fmt.Sprintf("%q (%s)", vault+"/"+item.Title, id)
+		}
+		if found == "" || seen[found] {
+			return scope, errors.New("unknown or duplicate item")
+		}
+		seen[found] = true
+		scope.Refs = append(scope.Refs, found)
+		scope.Labels = append(scope.Labels, label)
+		scope.Fields = append(scope.Fields, fields)
+	}
+	return scope, nil
+}
+
+func (s grantScope) phoneMessage() (string, string, error) {
+	// Stock Flux puts Service in “Approve ... for user ...?” and shows
+	// RHost separately under “From:”. Both are part of the signed message.
+	b, err := json.Marshal(s)
+	if err != nil {
+		return "", "", err
+	}
+	sum := sha256.Sum256(b)
+	count := fmt.Sprintf("%d backup items", len(s.Labels))
+	if len(s.Labels) == 1 {
+		count = "1 backup item"
+	}
+	headline := fmt.Sprintf("%d min of read access to all fields in %s", s.Minutes, count)
+	// These separators are trusted formatting. User-supplied text must be
+	// printable and can't introduce another line or hide an item.
+	const line = "\u2028"
+	source := fmt.Sprintf("%s session %.12s%sPurpose: %q%sItems:%s%s%sRequest: %x",
+		s.Agent.Name, s.Agent.Session, line, s.Reason, line, line, strings.Join(s.Labels, line), line, sum[:12])
+	if s.Worker != "" {
+		source = s.Worker + " / " + source
+	}
+	// Never omit items or truncate the scope to fit the provider's byte limit.
+	if len(headline) > 256 || len(source) > 256 {
+		return "", "", errors.New("request too long for phone approval")
+	}
+	return headline, source, nil
+}
+
+type grantSession struct {
+	dir     string
+	owner   agentIdentity
+	alive   func() bool
+	now     func() (int64, error)
+	read    func(context.Context, readerQuery) ([]byte, error)
+	consent func(context.Context, grantScope) error
+}
+
+type lease struct {
+	Label string
+	Until int64
+}
+
+type leases map[string]lease
+
+func (s grantSession) path() string {
+	a := s.owner
+	return filepath.Join(s.dir, fmt.Sprintf("%d-%s-%d-%d-%s.json", a.UID, a.Name, a.PID, a.Start, a.Session))
+}
+
+func (s grantSession) load(now int64) (leases, error) {
+	m := leases{}
+	b, err := os.ReadFile(s.path())
+	if errors.Is(err, os.ErrNotExist) {
+		return m, nil
+	}
+	if err != nil || json.Unmarshal(b, &m) != nil || m == nil {
+		return nil, errors.New("invalid grant state")
+	}
+	for key, l := range m {
+		if l.Until <= now {
+			delete(m, key)
+		}
+	}
+	return m, nil
+}
+
+func (s grantSession) store(m leases) error {
+	// The local socket and remote broker each serialize their own requests.
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	tmp := s.path() + ".new"
+	defer os.Remove(tmp)
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path())
+}
+
+// A review holds a socket while omp loads the catalog on another connection.
+// Serialize actual reader, grant and phone operations, never the open question.
+func (s grantSession) handleLocked(ctx context.Context, dir string, r credentialRequest) ([]byte, error) {
+	lock, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil || !s.alive() {
+		return nil, errSession
+	}
+	return s.handle(ctx, r)
+}
+
+func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, error) {
+	denied := errors.New("credential request not authorized")
+	if r.Op == "catalog" {
+		return s.read(ctx, readerQuery{Op: "catalog"})
+	}
+	if !s.alive() {
+		return nil, denied
+	}
+	if r.Op == "revoke" {
+		if err := os.Remove(s.path()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return []byte("Revoked all grants for " + s.owner.String()), nil
+	}
+	now, err := s.now()
+	if err != nil {
+		return nil, err
+	}
+	m, err := s.load(now)
+	if err != nil {
+		return nil, err
+	}
+	switch r.Op {
+	case "status":
+		lines := make([]string, 0, len(m))
+		for _, l := range m {
+			lines = append(lines, fmt.Sprintf("%s: %ds left", l.Label, l.Until-now))
+		}
+		sort.Strings(lines)
+		return []byte(fmt.Sprintf("%s: %d active grants\n%s", s.owner, len(m), strings.Join(lines, "\n"))), nil
+	case "grant":
+		if len(r.Items) == 0 || len(r.Items) > 32 || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || r.Method != "phone" {
+			return nil, denied
+		}
+		data, err := s.read(ctx, readerQuery{Op: "catalog"})
+		if err != nil || len(data) > maxCatalog {
+			return nil, denied
+		}
+		scope, err := resolveScope(s.owner, r, data)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.consent(ctx, scope); err != nil {
+			return nil, fmt.Errorf("credential consent: %w", err)
+		}
+		if ctx.Err() != nil || !s.alive() {
+			return nil, denied
+		}
+		start, err := s.now()
+		if err != nil {
+			return nil, err
+		}
+		for i, id := range scope.Refs {
+			m[id] = lease{scope.Labels[i], start + int64(scope.Minutes)*60}
+		}
+		if len(m) > 256 {
+			return nil, errors.New("too many active grants")
+		}
+		if err := s.store(m); err != nil {
+			return nil, err
+		}
+		return []byte(fmt.Sprintf("Granted %d items to %s for %d minutes", len(scope.Refs), s.owner, scope.Minutes)), nil
+	case "read":
+		if len(m) == 0 || !validText(r.Ref, 200) || !strings.HasPrefix(r.Ref, "backup://") {
+			return nil, denied
+		}
+		q := readerQuery{Op: "read", Ref: r.Ref}
+		for id := range m {
+			q.Allowed = append(q.Allowed, id)
+		}
+		data, err := s.read(ctx, q)
+		if err != nil || len(data) == 0 || len(data) > maxSecret || ctx.Err() != nil || !s.alive() {
+			clear(data)
+			return nil, denied
+		}
+		end, err := s.now()
+		if err != nil {
+			clear(data)
+			return nil, err
+		}
+		// The reader does not disclose which alias matched. Fail closed if any
+		// authorization in that lookup expired while unlocking the snapshot.
+		for _, l := range m {
+			if l.Until <= end {
+				clear(data)
+				return nil, denied
+			}
+		}
+		return data, nil
+	}
+	return nil, denied
+}

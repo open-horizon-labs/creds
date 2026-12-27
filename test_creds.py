@@ -1,14 +1,19 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
-import ssl
-import threading
+import io
+import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from pykeepass import create_database, PyKeePass
 
@@ -181,6 +186,260 @@ class Copies(unittest.TestCase):
         with self.assertRaises(creds.Problem):
             creds.combine(self.root / 'a', self.key, self.root / 'b')
         self.assertEqual((self.root / 'a').read_bytes(), before)
+
+
+class RunSources(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), PATH=str(self.root), clear=True))
+        self.execute = self.enterContext(patch.object(os, 'execvpe'))
+        self.config = self.root / '.config/creds'
+        self.config.mkdir(parents=True)
+        self.address = str(self.root / 'approvals.sock')
+        self.enterContext(patch.object(creds, '_APPROVAL_SOCKET', self.address))
+
+    def cli(self, *assignments):
+        args = ['creds', 'run']
+        for assignment in assignments:
+            args.extend(['--env', assignment])
+        with patch.object(sys, 'argv', args + ['--', 'trusted', 'arg']):
+            creds.main()
+
+    def control(self, *args):
+        with patch.object(sys, 'argv', ['creds', *args]), patch.object(sys, 'stdout', io.StringIO()) as out:
+            creds.main()
+            return out.getvalue()
+
+    def op(self, status=0, *, remote=False):
+        (self.config / 'connect-vault').write_text('Automation\n')
+        if remote:
+            (self.config / 'fleet-ssh').write_text('reader@example.org\n')
+        else:
+            os.environ.update(OP_CONNECT_HOST='https://connect.example.org', OP_CONNECT_TOKEN='synthetic')
+        reader = self.root / 'op'
+        reader.write_text(f'''#!{sys.executable}
+import os, sys
+if sys.argv[1:] != ["read", "--no-newline", "op://Automation/My Item/password"] or "LOCAL" in os.environ:
+    sys.exit(2)
+sys.stderr.write("private diagnostic")
+sys.stdout.write(" synthetic key ")
+sys.exit({status})
+''')
+        reader.chmod(0o700)
+
+    @staticmethod
+    def frame(value):
+        return b'+' + len(value).to_bytes(4, 'big') + value
+
+    def serve(self, *values):
+        listener = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        listener.bind(self.address)
+        listener.listen()
+        listener.settimeout(5)
+
+        def exchange():
+            requests = []
+            for value in values:
+                with listener.accept()[0] as client:
+                    client.settimeout(5)
+                    with client.makefile('rb') as stream:
+                        requests.append(json.load(stream))
+                    client.sendall(self.frame(value))
+            return requests
+
+        return self.enterContext(ThreadPoolExecutor(max_workers=1)).submit(exchange)
+
+    def test_connect_without_local_vault_or_approval(self):
+        self.op()
+        self.cli('KEY=op://Automation/My Item/password')
+        child = self.execute.call_args.args[2]
+        self.assertEqual(child['KEY'], ' synthetic key ')
+        self.assertNotIn('OP_CONNECT_TOKEN', child)
+
+    def test_no_desktop_login_or_unconfigured_vault(self):
+        ref = 'KEY=op://Automation/My Item/password'
+        vault = self.config / 'connect-vault'
+        with patch.object(subprocess, 'run') as invoke:
+            os.environ.update(OP_CONNECT_HOST='https://connect.example.org', OP_CONNECT_TOKEN='synthetic')
+            with self.assertRaises(creds.Problem):
+                self.cli(ref)
+            for name in ('', 'Automation\nOther', 'Auto', 'automation', 'Other'):
+                vault.write_text(name)
+                with self.subTest(name=name), self.assertRaises(creds.Problem):
+                    self.cli(ref)
+            vault.write_text('Automation')
+            for key in ('OP_CONNECT_HOST', 'OP_CONNECT_TOKEN'):
+                with patch.dict(os.environ, {key: ''}), self.assertRaises(creds.Problem):
+                    self.cli(ref)
+            remote = self.config / 'fleet-ssh'
+            for name in ('', '-oProxyCommand=invalid', 'one\ntwo'):
+                remote.write_text(name)
+                with self.subTest(host=name), self.assertRaises(creds.Problem):
+                    self.cli(ref)
+            remote.unlink()
+            remote.symlink_to(self.root / 'missing')
+            with self.assertRaises(creds.Problem):
+                self.cli(ref)
+            invoke.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_remote_connect_keeps_reference_literal_and_never_falls_back(self):
+        self.op(remote=True)
+        ssh = self.root / 'ssh'
+        ssh.write_text(f'''#!{sys.executable}
+import os, sys, subprocess
+if sys.argv[-2] != 'reader@example.org':
+    sys.exit(1)
+sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).returncode)
+''')
+        ssh.chmod(0o700)
+        self.cli('KEY=op://Automation/My Item/password')
+        self.assertEqual(self.execute.call_args.args[2]['KEY'], ' synthetic key ')
+        marker = self.root / 'unexpected'
+        with self.assertRaises(creds.Problem):
+            self.cli(f'KEY=op://Automation/$(echo bad >{marker.name})/password')
+        self.assertFalse(marker.exists())
+        ssh.unlink()
+        os.environ.update(OP_CONNECT_HOST='https://connect.example.org', OP_CONNECT_TOKEN='synthetic')
+        with self.assertRaises(creds.Problem):
+            self.cli('KEY=op://Automation/My Item/password')
+        self.execute.assert_called_once()
+
+    def test_catalog_matches_only_names_and_never_shows_values(self):
+        ref = 'backup://Team/id:abc'
+        catalog = json.dumps([
+            {'ref': ref, 'title': 'Straße', 'fields': ['password', '3 API / Token'], 'value': 'private'},
+            {'ref': 'backup://Home/id:xyz', 'title': 'Other', 'fields': ['username']},
+        ]).encode()
+        requests = self.serve(*([catalog] * 5))
+        first = ref + '\tStraße\tpassword\t3 API / Token\n'
+        for term in ('STRASSE', 'ID:ABC', 'token'):
+            self.assertEqual(self.control('catalog', term), first)
+        self.assertEqual(self.control('catalog', 'private'), '')
+        self.assertEqual(self.control('catalog'), first + 'backup://Home/id:xyz\tOther\tusername\n')
+        self.assertEqual(requests.result(), [{'op': 'catalog'}] * 5)
+
+    def test_catalog_refuses_invalid_names_or_unusable_refs(self):
+        row = {'ref': 'backup://Team/id:abc', 'title': 'Name', 'fields': ['password']}
+        with patch.object(sys, 'stdout', io.StringIO()) as out:
+            for change in ({'title': '\x1b[31m'}, {'ref': 'backup://Team/Title'},
+                           {'fields': ['line\nbreak']}, {'fields': [{'value': 'private'}]}):
+                with patch.object(creds, '_exchange', return_value=json.dumps([row | change]).encode()):
+                    with self.assertRaises(creds.Problem):
+                        creds._catalog('')
+            self.assertEqual(out.getvalue(), '')
+
+    def test_grant_scope_and_controls(self):
+        requests = self.serve(b'granted\n', b'active', b'revoked', b'approved')
+        items = ['backup://Team/id:ab_c', 'backup://Home/My Account']
+        self.assertEqual(self.control('grant', *items, '--reason', 'Rotate keys'), 'granted\n')
+        self.assertEqual(self.control('grants'), 'active\n')
+        self.assertEqual(self.control('revoke'), 'revoked\n')
+        self.assertEqual(self.control('grant', items[0], '--reason', 'Deploy Δ', '--minutes', '240',
+                                      '--via', 'phone'), 'approved\n')
+        self.assertEqual(requests.result(), [
+            {'op': 'grant', 'items': items, 'reason': 'Rotate keys', 'minutes': 15, 'method': 'phone'},
+            {'op': 'status'}, {'op': 'revoke'},
+            {'op': 'grant', 'items': items[:1], 'reason': 'Deploy Δ', 'minutes': 240, 'method': 'phone'},
+        ])
+        self.execute.assert_not_called()
+
+    def test_unverified_session_is_not_a_denial_or_an_empty_grant_list(self):
+        with patch.object(socket, 'socket') as sock:
+            client = sock.return_value.__enter__.return_value
+            client.recv.return_value = b''
+            with self.assertRaisesRegex(creds.Problem, 'direct foreground bash.*same saved agent session'):
+                self.control('grants')
+            with self.assertRaisesRegex(creds.Problem, 'Stop; do not retry'):
+                self.control('grant', 'backup://Team/id:abc', '--reason', 'Read staging status', '--via', 'phone')
+            self.assertEqual(client.sendall.call_count, 2)
+        self.execute.assert_not_called()
+
+    def test_desktop_grant_is_not_redirected(self):
+        with patch.object(socket, 'socket') as sock, patch.object(sys, 'stderr', io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as rejected:
+                self.control('grant', 'backup://Team/id:abc', '--reason', 'Deploy', '--via', 'desktop')
+            self.assertEqual(rejected.exception.code, 2)
+            self.assertIn('omp ask', err.getvalue())
+            self.assertIn('--via phone', err.getvalue())
+            sock.assert_not_called()
+
+    def test_invalid_grant_never_contacts_service(self):
+        item = 'backup://Home/id:abc'
+        with patch.object(socket, 'socket') as sock:
+            for items, reason, minutes in (([item], ' ', 1), ([item], 'x\ny', 15), ([item], 'é' * 257, 1),
+                                           ([item], 'test', 0), ([item], 'test', 241), ([item] * 33, 'test', 1),
+                                           ([item, item + '/password'], 'test', 1), (['op://Automation/x'], 'test', 1)):
+                with self.assertRaises(creds.Problem):
+                    self.control('grant', *items, '--reason', reason, '--minutes', str(minutes))
+            sock.assert_not_called()
+
+    def test_backup_matching_connect_vault_only_sends_reads(self):
+        self.op()
+        requests = self.serve(' café\n'.encode(), b'other')
+        ref = 'backup://Automation/Δ/Account/API key'
+        self.cli('FIRST=' + ref, 'SECOND=backup://Automation/id:abc/password')
+        self.assertEqual(requests.result(), [{'op': 'read', 'ref': ref},
+                                             {'op': 'read', 'ref': 'backup://Automation/id:abc/password'}])
+        self.execute.assert_called_once_with('trusted', ['trusted', 'arg'],
+                                             os.environ | {'FIRST': ' café\n', 'SECOND': 'other'})
+
+    def test_mixed_sources(self):
+        self.op()
+        key, db = self.root / 'key', self.root / 'local.kdbx'
+        key.write_bytes(os.urandom(32))
+        vault = create_database(str(db), keyfile=str(key))
+        vault.add_entry(vault.root_group, 'Demo', 'user', 'local key')
+        vault.save()
+        os.environ.update(CREDS_DB=str(db), CREDS_KEYFILE=str(key))
+        requests = self.serve(b'recovery')
+        self.cli('RECOVERY=backup://Team/Example/password', 'LOCAL=Demo', 'KEY=op://Automation/My Item/password')
+        self.assertEqual(requests.result(), [{'op': 'read', 'ref': 'backup://Team/Example/password'}])
+        expected = os.environ | {'LOCAL': 'local key', 'KEY': ' synthetic key ', 'RECOVERY': 'recovery'}
+        del expected['OP_CONNECT_TOKEN']
+        self.execute.assert_called_once_with('trusted', ['trusted', 'arg'], expected)
+
+    def test_validate_every_assignment_before_any_read(self):
+        self.op()
+        with patch.object(creds, '_approved_read') as approve, patch.object(creds, '_op_read') as connect:
+            for bad in ('A=Demo', '1bad=Demo', 'B=', 'B', 'B=op://Private/x/y', 'B=op://Automation/x',
+                        'B=other://Team/token', 'B=op://Automation2/x/y',
+                        'B=backup://Home/title', 'B=backup://Home//password', 'B=backup://Home/x\n/y',
+                        'B=backup://Home/"x"/y', 'B=backup://Home/x\\y/z', 'B=backup://Home/' + 'é' * 100 + '/z'):
+                with self.subTest(bad=bad), self.assertRaises(creds.Problem):
+                    self.cli('A=backup://Home/x/y', 'C=op://Automation/x/y', bad)
+            approve.assert_not_called()
+            connect.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_op_failure_hides_both_streams(self):
+        self.op(status=1)
+        result = subprocess.run([sys.executable, creds.__file__, 'run', '--env',
+                                 'KEY=op://Automation/My Item/password', '--', 'trusted'],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(result.stderr, b'creds: 1Password read failed\n')
+
+    def test_denied_invalid_or_incomplete_never_falls_back(self):
+        good = self.frame(b'private')
+        with patch.object(creds, 'paths') as local, patch.object(creds, '_op_read') as connect, \
+                patch.object(socket, 'socket') as sock:
+            client = sock.return_value.__enter__.return_value
+            for response in (b'', b'-private', self.frame(b''), good[:-1], good + b'x',
+                             self.frame(b'\xff'), self.frame(b'private\0'), TimeoutError('private'),
+                             self.frame(b'x' * (1024 * 1024 + 1))):
+                client.recv.side_effect = [response, b'']
+                with self.assertRaises(creds.Problem) as error:
+                    self.cli('KEY=backup://Automation/My Item/password')
+                self.assertNotIn('private', str(error.exception))
+                client.sendall.assert_called_once()
+                self.assertEqual(json.loads(client.sendall.call_args.args[0]),
+                                 {'op': 'read', 'ref': 'backup://Automation/My Item/password'})
+                client.sendall.reset_mock()
+            local.assert_not_called()
+            connect.assert_not_called()
+        self.execute.assert_not_called()
 
 
 class Credentials(unittest.TestCase):

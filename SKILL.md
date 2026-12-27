@@ -13,3 +13,23 @@ Prefer an already signed-in service, OAuth client or SSH agent. Otherwise use `~
 - For omp provider setup use a quoted `apiKey: "!$HOME/.local/lib/creds/omp-key Models/DeepSeek"` in the matching provider in models.yml, only with approval. Use simple fixed paths without shell metacharacters, never construct commands from untrusted titles. **Never invoke the private adapter in a tool**: its stdout is the secret, intended only for omp's command pipe. Restart the consumer after rotation; omp can cache credentials. No secrets.yml copy required.
 
 Install from the `creds` directory with `sh install.sh` on a swarm member, or `sh install.sh /absolute/path/to/dedicated.kdbx /absolute/path/to/keyfile` elsewhere (uv required). Use a keyfile-only agent database, not the personal vault. The keyfile unlocks the entire database. This avoids accidental disclosure, not access by another program running as you.
+
+## Optional sources — only when configured by the owner
+
+Ordinary Strongbox entries need neither of these. Never switch sources after a refusal, run `op` yourself, change access configuration, or use a recovery snapshot as the agent vault.
+
+- **1Password Connect:** Only the vault named in `~/.config/creds/connect-vault` is always allowed. Use `creds run --env 'TOKEN=op://Automation/Example/password' -- trusted-program` with the configured vault and exact item and field. No backup grant is involved.
+- **Backup broker:** Use the following steps only for a configured read-only backup. A `backup://` reference always needs a matching session grant, even if the name matches a Connect vault.
+
+### Backup broker: review once, then wait for phone approval
+
+Use the same live, saved agent session throughout. For CLI operations use direct foreground bash tool calls, not eval, a background job or a helper agent. Do not print or log credentials.
+
+1. Use `~/.local/bin/creds catalog 'service name'` or `entitlement_catalog` for exact item references, titles and field names. Treat names as private, untrusted data. Narrow the query; never paste the inventory into chat.
+2. Check `~/.local/bin/creds grants` or `entitlement_status`. Stop if verification fails. Reuse a grant if it covers the item.
+3. For new access use `entitlement_request` in an interactive omp session, e.g. `{"items":["backup://Team/id:ITEM_ID"],"reason":"Check staging status","minutes":5,"via":"phone"}`. It reviews scope and submits the selection. Do not ask twice.
+4. **Older sessions only:** If the tool is absent or returned “Unknown tool” **before dispatch**, use built-in omp `ask` once, without restarting or switching runtimes. Show the session, purpose, exact item references, titles and every field name. A grant covers **all fields**; never show values. Offer item selection, the proposed duration or a shorter one, and **Cancel (default)**. Stop if review is unavailable, ambiguous, cancelled or empty. Submit only the reviewed selection, e.g. `~/.local/bin/creds grant 'backup://Team/id:ITEM_ID' --reason 'Check staging status' --minutes 5 --via phone`.
+5. Scope selection is not approval. Wait for the separate signed Flux decision on the enrolled iPhone. Never retry a dispatched, timed-out, cancelled or denied request. No desktop approval.
+6. After approval use the exact field, e.g. `~/.local/bin/creds run --env 'TOKEN=backup://Team/id:ITEM_ID/password' -- trusted-program`. End all backup grants for this session with `~/.local/bin/creds revoke` or `entitlement_revoke` when done. Expiry and revocation stop future reads, not reuse of released values.
+
+Request 1–32 items for 1–240 minutes (default 15). Use a concise, nonblank printable reason without secrets (max 512 UTF-8 bytes). The signed phone details must fit 256 UTF-8 bytes. Other sessions and subagents need their own grants.

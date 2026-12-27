@@ -1,0 +1,15 @@
+[Unit]
+Description=Fleet Approvals credential requests
+
+[Socket]
+ListenStream=/run/fleet-approvals.sock
+Accept=yes
+# The pinned review, catalog lookup and optional reminder use separate peers.
+MaxConnections=8
+SocketMode=0600
+# Locked until the administrator selects the enrolled account in a drop-in.
+SocketUser=root
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

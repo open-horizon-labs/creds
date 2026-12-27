@@ -1,0 +1,28 @@
+[Unit]
+Description=Review an agent entitlement or release a granted field
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/creds-broker
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+RuntimeMaxSec=350s
+RuntimeDirectory=fleet-approvals-grants
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The verifier must be able to stop a timed-out reader or session probe
+# after dropping that child's UID.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID CAP_KILL

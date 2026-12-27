@@ -8,7 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -208,16 +211,209 @@ def wait_for(db, key, name, timeout):
         time.sleep(min(2, remaining))
 
 
-def run(vault, assignments, command):
-    if not command or command[0] != '--' or len(command) < 2:
-        raise Problem('expected -- followed by a trusted command')
-    values = {}
+_APPROVAL_SOCKET = '/var/run/fleet-approvals.sock' if sys.platform == 'darwin' else '/run/fleet-approvals.sock'
+
+
+def _printable(text):
+    return isinstance(text, str) and text.isprintable() and bool(text.strip())
+
+
+def _backup_ref(ref, *, read=False, canonical=False):
+    if (not _printable(ref) or not ref.startswith('backup://') or '"' in ref
+            or '\\' in ref or len(ref.encode()) > 200):
+        return False
+    vault, _, item = ref.removeprefix('backup://').partition('/')
+    if not vault.strip() or not item.strip():
+        return False
+    if read:
+        title, _, field = item.rpartition('/')
+        return bool(title.strip() and field.strip())
+    if canonical or item.startswith('id:'):
+        return bool(re.fullmatch(r'id:[A-Za-z0-9_-]+', item))
+    return True
+
+
+def _references(assignments):
+    local, connect, backup = {}, {}, {}
     for assignment in assignments:
         variable, sep, path = assignment.partition('=')
-        if not sep or variable in values:
-            raise Problem('use one --env VARIABLE=Group/Title per variable')
-        values[env_name(variable)] = ready(vault, path).password
-    os.execvpe(command[1], command[1:], os.environ | values)
+        env_name(variable)
+        if not sep or not path or variable in local or variable in connect or variable in backup:
+            raise Problem('use one --env VARIABLE=REFERENCE per variable')
+        if path.startswith('backup://'):
+            if not _backup_ref(path, read=True):
+                raise Problem('expected a printable backup://Vault/Title/field (max 200 bytes)')
+            backup[variable] = path
+        elif path.startswith('op://'):
+            parts = path.removeprefix('op://').split('/')
+            if len(parts) not in (3, 4) or not path.isprintable() or not all(part.strip() for part in parts):
+                raise Problem('expected op://Vault/Item/[Section/]field')
+            connect[variable] = path
+        elif '://' in path:
+            raise Problem('unknown credential source')
+        else:
+            local[variable] = path
+    return local, connect, backup
+
+
+def _credential(raw):
+    if not raw or b'\0' in raw:
+        raise Problem('empty or invalid credential')
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Problem('invalid credential encoding') from None
+
+
+def _connect_host(references):
+    config = Path.home() / '.config/creds'
+    try:
+        vault = (config / 'connect-vault').read_text(encoding='utf-8').removesuffix('\n')
+    except FileNotFoundError:
+        raise Problem('1Password Connect is not enabled; no ~/.config/creds/connect-vault') from None
+    if not _printable(vault) or vault != vault.strip() or any(c in vault for c in '/\\?#%'):
+        raise Problem('expected one literal vault name or ID in ~/.config/creds/connect-vault')
+    prefix = f'op://{vault}/'
+    if not all(ref.startswith(prefix) for ref in references):
+        raise Problem('reference outside the configured Connect vault')
+
+    remote = config / 'fleet-ssh'
+    try:
+        host = remote.read_text(encoding='utf-8').strip()
+    except FileNotFoundError:
+        if remote.is_symlink():
+            raise Problem('missing SSH configuration target')
+        # Never run the local CLI with only a desktop login.
+        if not all(os.environ.get(key, '').strip() for key in ('OP_CONNECT_HOST', 'OP_CONNECT_TOKEN')):
+            raise Problem('local op requires OP_CONNECT_HOST and OP_CONNECT_TOKEN')
+        return None
+    if not re.fullmatch(r'(?:[a-zA-Z0-9_][\w.-]*@)?[a-zA-Z0-9][\w.-]*', host, re.ASCII):
+        raise Problem('expected a single SSH host or user@host')
+    return host
+
+
+def _op_read(reference, host):
+    command = ['op', 'read', '--no-newline', reference]
+    if host:
+        # SSH passes a command string to the remote shell, not an argv.
+        command = ['ssh', '-T', '-a', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
+                   '-oClearAllForwardings=yes', host, shlex.join(command)]
+    try:
+        result = subprocess.run(command, timeout=30,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Problem('1Password read failed or timed out') from None
+    if result.returncode:
+        raise Problem('1Password read failed')
+    return _credential(result.stdout)
+
+
+def _exchange(op, **fields):
+    message = json.dumps({'op': op, **fields}, ensure_ascii=False, separators=(',', ':')).encode()
+    if len(message) > 16 * 1024:
+        raise Problem('backup request exceeds 16 KiB')
+    # EOF alone cannot distinguish a complete credential from a truncated one.
+    limit = 5 + (16 if op == 'catalog' else 1) * 1024 * 1024
+    response = bytearray()
+    deadline = time.monotonic() + 175
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(175)
+            client.connect(_APPROVAL_SOCKET)
+            client.settimeout(max(0, deadline - time.monotonic()))
+            client.sendall(message)
+            client.shutdown(socket.SHUT_WR)
+            while len(response) <= limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                client.settimeout(remaining)
+                chunk = client.recv(min(65536, limit + 1 - len(response)))
+                if not chunk:
+                    break
+                response.extend(chunk)
+    except OSError:
+        raise Problem('backup broker unavailable or timed out; check the local socket. '
+                      'Do not retry a grant or switch sources.') from None
+    if (not 5 < len(response) <= limit or not response.startswith(b'+')
+            or int.from_bytes(response[1:5], 'big') != len(response) - 5):
+        if op == 'status':
+            raise Problem('cannot verify backup access. Run ~/.local/bin/creds grants as a direct '
+                          'foreground bash tool call in the same saved agent session, not through '
+                          'eval, a helper agent or a background job. If verification fails, stop.')
+        if op == 'catalog':
+            raise Problem('backup catalog unavailable or invalid; check the broker reader. '
+                          'Do not switch credential sources.')
+        if op == 'grant':
+            raise Problem('phone grant denied or invalid; signed details must fit 256 bytes. '
+                          'Stop; do not retry or switch approval methods.')
+        raise Problem(f'backup {op} denied or invalid response. Stop; check ~/.local/bin/creds grants '
+                      'in the same agent session. Do not retry through op.')
+    del response[:5]
+    return response
+
+
+def _approved_read(reference):
+    return _credential(_exchange('read', ref=reference))
+
+
+def _catalog(query):
+    try:
+        rows = json.loads(_exchange('catalog').decode())
+    except ValueError:
+        raise Problem('invalid backup catalog') from None
+    if not isinstance(rows, list):
+        raise Problem('invalid backup catalog')
+    query = query.casefold()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise Problem('invalid backup catalog entry')
+        ref, title, fields = row.get('ref'), row.get('title'), row.get('fields')
+        if (not _backup_ref(ref, canonical=True) or not _printable(title)
+                or not isinstance(fields, list) or not fields
+                or not all(_printable(f) and _backup_ref(ref + '/' + f, read=True) for f in fields)):
+            raise Problem('invalid backup catalog entry')
+        if query in ref.casefold() or query in title.casefold() or any(query in f.casefold() for f in fields):
+            print(ref, title, *fields, sep='\t')
+
+
+def _approval_method(value):
+    if value != 'phone':
+        raise argparse.ArgumentTypeError('phone approval only. Use entitlement_request in omp. '
+                                         'Only if unavailable before dispatch, review scope with '
+                                         'omp ask before submitting with --via phone.')
+    return value
+
+
+def _grant(args):
+    if not 1 <= len(args.items) <= 32 or not all(_backup_ref(item) for item in args.items):
+        raise Problem('expected 1–32 backup://Vault/id:ITEM_ID or backup://Vault/Title items (max 200 bytes each)')
+    if not _printable(args.reason) or len(args.reason.encode()) > 512:
+        raise Problem('expected a nonblank printable reason (max 512 bytes)')
+    if not 1 <= args.minutes <= 240:
+        raise Problem('expected 1–240 minutes')
+    return _exchange('grant', items=args.items, reason=args.reason, minutes=args.minutes, method=args.via)
+
+
+def run(assignments, command):
+    if len(command) < 2 or command[0] != '--' or not command[1]:
+        raise Problem('expected -- followed by a trusted command')
+    local, connect, backup = _references(assignments)
+    host = _connect_host(connect.values()) if connect else None
+    # Never pass resolved values to op.
+    values = {}
+    if local:
+        vault = open_vault(*paths())
+        for variable, path in local.items():
+            values[variable] = ready(vault, path).password
+    for variable, path in connect.items():
+        values[variable] = _op_read(path, host)
+    for variable, path in backup.items():
+        values[variable] = _approved_read(path)
+    environment = os.environ | values
+    if connect and 'OP_CONNECT_TOKEN' not in values:
+        environment.pop('OP_CONNECT_TOKEN', None)
+    os.execvpe(command[1], command[1:], environment)
 
 
 def request(entry, method, path, body):
@@ -271,10 +467,29 @@ def main():
             p.add_argument('method', choices=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
             p.add_argument('path')
             p.add_argument('--json-stdin', action='store_true')
+    p = commands.add_parser('catalog', help='search item refs, titles and field names (optional backup broker)')
+    p.add_argument('query', nargs='?', default='')
+    p = commands.add_parser('grant', help='request phone approval for all fields of backup items in this session')
+    p.add_argument('items', nargs='+', metavar='ITEM', help='backup://Vault/id:ITEM_ID or backup://Vault/Title')
+    p.add_argument('--reason', required=True, help='why this agent needs these items')
+    p.add_argument('--minutes', type=int, default=15, help='1–240 minutes (default: 15)')
+    p.add_argument('--via', type=_approval_method, metavar='phone', default='phone',
+                   help='Flux iPhone approval (default: %(default)s)')
+    commands.add_parser('grants', help='show backup access for this agent session')
+    commands.add_parser('revoke', help='end all backup grants for this agent session')
     child = commands.add_parser('run', help='inject into a trusted process; its output is not filtered')
-    child.add_argument('--env', action='append', required=True, metavar='VAR=Group/Title')
+    child.add_argument('--env', action='append', required=True, metavar='VAR=REFERENCE',
+                       help='Group/Title or, if configured, op://Vault/Item/field or backup://Vault/id:ITEM_ID/field')
     child.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.action == 'run':
+        return run(args.env, args.command)
+    if args.action == 'catalog':
+        return _catalog(args.query)
+    if args.action in ('grant', 'grants', 'revoke'):
+        response = _grant(args) if args.action == 'grant' else _exchange('status' if args.action == 'grants' else 'revoke')
+        print(response.decode().rstrip('\n'))
+        return
     db, key = paths()
     if args.action == 'wait':
         return wait_for(db, key, args.name, args.timeout)
@@ -293,8 +508,6 @@ def main():
             raise Problem('empty or missing credential')
         return store(db, key, args.name, args.url, password, args.replace)
     vault = open_vault(db, key)
-    if args.action == 'run':
-        return run(vault, args.env, args.command)
     if args.action == 'request':
         return request(ready(vault, args.name), args.method, args.path,
                        sys.stdin.buffer.read() if args.json_stdin else None)
