@@ -52,6 +52,114 @@ Omit `--file` to import from the environment. Importing does not remove existing
 
 This reduces accidental disclosure. It is not a sandbox, an authorization policy, or protection against hostile software running as your user. The vault is decrypted in process memory. Do not give untrusted programs access to the keyfile.
 
+## Optional sources for `run`
+
+The standalone vault needs no agent, approval service or 1Password account.
+You can also install the CLI with `sh install.sh` without vault paths to use
+only the sources below. Neither is enabled by the installer. Each `--env`
+selects one source; a failed read stops the command without trying another.
+Only the dedicated local vault supports writes, `merge` and `request`.
+
+### Always-allowed 1Password Connect vault
+
+Use this only for items that **do not require approval**. Give Connect a
+read-only token scoped to one dedicated vault. On each client put its exact
+name or ID on one line in `~/.config/creds/connect-vault`, for example:
+
+```sh
+printf '%s\n' Automation > ~/.config/creds/connect-vault
+```
+
+Choose how `op read` runs:
+
+- **Local:** Install the 1Password CLI and supply `OP_CONNECT_HOST` and
+  `OP_CONNECT_TOKEN` securely in the calling environment. Both are required;
+  a desktop login alone is not enough. Do not put the token in a command
+  line, checkout or chat.
+- **SSH:** If only a dedicated host has Connect access, configure its
+  noninteractive `op` command to use Connect exclusively. Pin its host key,
+  then put its SSH alias or `user@host` on one line in
+  `~/.config/creds/fleet-ssh`. This selects SSH instead of local `op`.
+  The remote host receives the reference and returns the value over SSH.
+  A failed remote read never retries locally.
+
+```sh
+creds run --env 'TOKEN=op://Automation/Example/password' -- trusted-program
+```
+
+Use `op://Vault/Item/field` or `op://Vault/Item/Section/field`. The vault
+must match the file exactly. When resolving Connect references, `run` does
+not pass an inherited `OP_CONNECT_TOKEN` to the consumer. The file restricts
+what the CLI requests, not what another program can do with the token. Keep
+backup unlock secrets and administrator credentials out of this vault.
+
+### Session grants for read-only backups
+
+Install the [optional broker or relay](broker/README.md) separately.
+Never use the recovery snapshot as the writable agent vault. `backup://`
+references always go to the local broker socket, even when the vault name
+matches the configured Connect vault. A worker using a relay does not need
+the snapshot or its key.
+
+Run these commands in direct foreground bash tool calls in the same saved
+agent session. A separate shell, background job or helper agent may not
+be able to prove that session's identity.
+
+```sh
+creds catalog example
+creds grants
+```
+
+`catalog [query]` matches titles, item references and field names
+case-insensitively. Each tab-separated row gives an exact reference, title
+and field names, not values. Anyone with socket access can see this metadata
+without approval. Treat it as private, untrusted data. Use the returned
+`backup://Vault/id:ITEM_ID` reference. An exact, unambiguous
+`backup://Vault/Title` also works. If `grants` cannot verify the session,
+stop. Otherwise reuse an active grant when it covers the item.
+
+For new access, use `entitlement_request` in an interactive omp session.
+It reviews the scope once and submits the selection to Flux. For example:
+
+```json
+{"items":["backup://Team/id:ITEM_ID"],"reason":"Check staging status","minutes":5,"via":"phone"}
+```
+
+**Only in older sessions** where the tool is missing or returned “Unknown
+tool” before dispatch, use built-in omp `ask` once. Show the session,
+purpose, exact item references, titles and all field names, never values.
+Let the owner choose items, keep or shorten the proposed duration, or
+**Cancel (default)**. Stop if review is unavailable or the selection is
+unclear or empty. Submit only the reviewed selection in that same session:
+
+```sh
+~/.local/bin/creds grant 'backup://Team/id:ITEM_ID' --reason 'Check staging status' --minutes 5 --via phone
+```
+
+Selection alone does not authorize access. Wait for a separate signed Flux
+decision on the enrolled iPhone. **Never retry a dispatched, timed-out,
+cancelled or denied request.** `--via phone` is the only method and the
+default. Request 1–32 items for 1–240 minutes (default 15). Keep `--reason`
+printable, nonblank, free of secrets and under the 512 UTF-8 byte limit.
+The signed details, including session, reason, item labels, IDs and request
+digest, must fit 256 UTF-8 bytes. They are not silently truncated.
+
+After approval, append `/` and the exact field name (such as `password` or
+`3 API / Token`) to the item reference. Names are literal and case-sensitive,
+not URL encoded. Item and full field references must be printable, at most
+200 UTF-8 bytes, without double quotes or backslashes.
+
+```sh
+creds run --env 'TOKEN=backup://Team/id:ITEM_ID/password' -- trusted-program
+creds revoke
+```
+
+A grant permits repeated reads of **all available fields** on the selected
+items in this live session. Other sessions and subagents need their own
+grants. Missing or expired access fails without prompting. `revoke` ends
+all backup grants for this session. Neither expiry nor revocation can
+retrieve values a consumer already received.
+
 ## Test
 
-`~/.local/lib/creds/venv/bin/python test_creds.py` uses temporary databases and a loopback HTTPS server. Requires `openssl`. No provider account or real key needed.
+`~/.local/lib/creds/venv/bin/python test_creds.py` uses temporary databases, a loopback HTTPS server, test commands and a temporary Unix socket. Requires `openssl`. No provider account, broker, phone or real key needed.
