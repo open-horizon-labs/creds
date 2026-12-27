@@ -287,6 +287,9 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 	if ctx.Err() != nil || s.owner.Session == "" || !s.alive() {
 		return nil, denied
 	}
+	if r.Op == "observe" {
+		return s.observe(ctx, r)
+	}
 	if r.Op == "revoke" {
 		if err := os.Remove(s.path()); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -327,6 +330,13 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 	}
 	for ref := range m {
 		name := backupVault(ref)
+		// An observation lease must never reach the credential reader.
+		if strings.HasPrefix(ref, observationPrefix) {
+			if r.Op == "read" {
+				delete(m, ref)
+			}
+			continue
+		}
 		if !s.policy.protected(name) || (r.Op == "read" && name != vault) {
 			delete(m, ref)
 		}

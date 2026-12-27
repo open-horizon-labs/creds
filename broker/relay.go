@@ -41,6 +41,8 @@ func (e relayEnvelope) valid() bool {
 		return chatID.MatchString(r.Ref)
 	case "read":
 		return readVault(r.Ref) != ""
+	case "observe":
+		return r.validObservation()
 	case "grant":
 		if r.Method != "phone" || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || len(r.Items) == 0 || len(r.Items) > 32 {
 			return false
