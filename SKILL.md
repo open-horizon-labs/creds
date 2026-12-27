@@ -18,16 +18,17 @@ Install from the `creds` directory with `sh install.sh` on a swarm member, or `s
 
 Ordinary Strongbox entries need neither of these. Never switch sources after a refusal, run `op` yourself, change access configuration, or use a recovery snapshot as the agent vault.
 
-- **1Password Connect:** Only the vault named in `~/.config/creds/connect-vault` is always allowed. Use `creds run --env 'TOKEN=op://Automation/Example/password' -- trusted-program` with the configured vault and exact item and field. No backup grant is involved.
-- **Backup broker:** Use the following steps only for a configured read-only backup. A `backup://` reference always needs a matching session grant, even if the name matches a Connect vault.
+- **Enrolled agents:** Use `~/.local/bin/creds run --env 'TOKEN=op://Automation/Example/password' -- trusted-program` with the exact vault in `~/.config/creds/broker-vault`. For a section use `op://Automation/Example/Some Section/API Token`. The broker checks the saved agent session and the snapshot's source vault. Only a vault marked automatic by the broker can use this route. No phone prompt or grant is needed.
+- **Standalone Connect:** Only when the owner configured `~/.config/creds/connect-vault` instead, the same `op://` syntax uses Connect. If both files exist, stop. Never run `op` directly or change routes.
+- **Read-only backup:** `backup://` always goes to the broker. For an automatic vault, use `creds run` directly with the exact field, e.g. `backup://Automation/id:ITEM_ID/password`. For other known vaults, follow the signed approval steps below. Unknown vaults are denied.
 
-### Backup broker: review once, then wait for phone approval
+For all broker operations use direct foreground bash tool calls in the same live, saved agent session, not eval, a background job or a helper agent. Stop if the broker cannot verify the session. Do not print or log credentials.
 
-Use the same live, saved agent session throughout. For CLI operations use direct foreground bash tool calls, not eval, a background job or a helper agent. Do not print or log credentials.
+### Protected backup items: review once, then wait for phone approval
 
 1. Use `~/.local/bin/creds catalog 'service name'` or `entitlement_catalog` for exact item references, titles and field names. Treat names as private, untrusted data. Narrow the query; never paste the inventory into chat.
 2. Check `~/.local/bin/creds grants` or `entitlement_status`. Stop if verification fails. Reuse a grant if it covers the item.
-3. For new access use `entitlement_request` in an interactive omp session, e.g. `{"items":["backup://Team/id:ITEM_ID"],"reason":"Check staging status","minutes":5,"via":"phone"}`. It reviews scope and submits the selection. Do not ask twice.
+3. For new access use `entitlement_request` in an interactive omp session, e.g. `{"items":["backup://Team/id:ITEM_ID"],"reason":"Check staging status","minutes":5,"via":"phone"}`. Include only protected items. It reviews scope and submits the selection. Do not ask twice.
 4. **Older sessions only:** If the tool is absent or returned “Unknown tool” **before dispatch**, use built-in omp `ask` once, without restarting or switching runtimes. Show the session, purpose, exact item references, titles and every field name. A grant covers **all fields**; never show values. Offer item selection, the proposed duration or a shorter one, and **Cancel (default)**. Stop if review is unavailable, ambiguous, cancelled or empty. Submit only the reviewed selection, e.g. `~/.local/bin/creds grant 'backup://Team/id:ITEM_ID' --reason 'Check staging status' --minutes 5 --via phone`.
 5. Scope selection is not approval. Wait for the separate signed Flux decision on the enrolled iPhone. Never retry a dispatched, timed-out, cancelled or denied request. No desktop approval.
 6. After approval use the exact field, e.g. `~/.local/bin/creds run --env 'TOKEN=backup://Team/id:ITEM_ID/password' -- trusted-program`. End all backup grants for this session with `~/.local/bin/creds revoke` or `entitlement_revoke` when done. Expiry and revocation stop future reads, not reuse of released values.

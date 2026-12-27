@@ -1,0 +1,152 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const testPolicy = `{"automatic":{"Automation":"source-a"},"protected":["Team","Other"]}`
+
+func TestVaultPolicyParsing(t *testing.T) {
+	for _, bad := range []string{
+		`null`, `{}`, testPolicy + `{}`, `{"automatic":null,"protected":[]}`,
+		`{"automatic":{},"protected":null}`, `{"Automatic":{},"protected":[]}`,
+		`{"automatic":{},"protected":[],"fallback":true}`,
+		`{"automatic":{},"protected":[],"protected":["Team"]}`,
+		`{"automatic":{"A":"a","\u0041":"b"},"protected":[]}`,
+		`{"automatic":{"A":"a","B":"a"},"protected":[]}`,
+		`{"automatic":{"A":"a"},"protected":["A"]}`,
+		`{"automatic":{},"protected":["A","A"]}`,
+		`{"automatic":{"A":""},"protected":[]}`,
+		`{"automatic":{"A":"a/b"},"protected":[]}`,
+		`{"automatic":{"A/B":"a"},"protected":[]}`,
+		`{"automatic":{"A ":"a"},"protected":[]}`,
+		`{"automatic":{},"protected":["\ud800"]}`,
+	} {
+		if _, err := parseVaultPolicy([]byte(bad)); err == nil {
+			t.Errorf("accepted unsafe policy %s", bad)
+		}
+	}
+	p, err := parseVaultPolicy([]byte(`{"protected":[],"automatic":{}}`))
+	if err != nil || p.protected("Team") {
+		t.Fatal("explicit empty policy must deny", err)
+	}
+	dir := t.TempDir()
+	p, err = readVaultPolicy(filepath.Join(dir, "absent"))
+	if err != nil || !p.protected("Team") || len(p.Automatic) != 0 {
+		t.Fatal("missing policy should require approval", err)
+	}
+	path := filepath.Join(dir, "vault-policy.json")
+	if err := os.Symlink("missing", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readVaultPolicy(dir); err == nil {
+		t.Fatal("untrusted directory or dangling policy link treated as absent")
+	}
+}
+
+func TestBrokerVaultPolicy(t *testing.T) {
+	p, err := parseVaultPolicy([]byte(testPolicy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	alive := true
+	e := relayEnvelope{
+		Owner: agentIdentity{1000, 123, 456, "omp", "12345678-1234-1234-1234-123456789abc"},
+		Boot:  "abcdefab-1234-1234-1234-123456789abc",
+	}
+	s := remoteGrant(t.TempDir(), "worker-a", e, func() bool { return alive })
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	load := func() (vaultPolicy, error) { return p, nil }
+	s.now = func() (int64, error) { return 1, nil }
+	prompts, calls := 0, 0
+	s.consent = func(context.Context, grantScope) error { prompts++; return nil }
+	var last readerQuery
+	s.read = func(_ context.Context, q readerQuery) ([]byte, error) {
+		calls++
+		last = q
+		if q.Op == "catalog" {
+			return []byte(`[{"ref":"backup://Team/id:x","title":"Shared"},{"ref":"backup://Automation/id:x","title":"Shared"},{"ref":"backup://Hidden/id:x","title":"Unknown"}]`), nil
+		}
+		return []byte("value"), nil
+	}
+	run := func(r credentialRequest) ([]byte, error) { return s.handleLocked(ctx, s.dir, r, load) }
+	catalog, err := run(credentialRequest{Op: "catalog"})
+	if err != nil || bytes.Contains(catalog, []byte("Unknown")) || !bytes.Contains(catalog, []byte("Team/")) || !bytes.Contains(catalog, []byte("Automation/")) {
+		t.Fatal("wrong visible catalog", string(catalog), err)
+	}
+	grant := requestGrant()
+	for _, items := range [][]string{{"backup://Automation/Shared"}, {"backup://Team/Shared", "backup://Automation/id:x"}, {"backup://Team/Shared", "backup://Hidden/id:x"}} {
+		grant.Items = items
+		if _, err := run(grant); err == nil || prompts != 0 || calls != 1 || (strings.Contains(items[len(items)-1], "Automation") && grantRefusal("grant", err) != "-AUTO") {
+			t.Fatal("unsafe grant dispatch or refusal", items, err)
+		}
+	}
+	for _, ref := range []string{"op://Automation/Shared/key", "op://Automation/Shared/Section/key", "backup://Automation/id:x/key"} {
+		e.Request = credentialRequest{Op: "read", Ref: ref}
+		wire, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := remoteRequest("worker-a", bytes.NewReader(wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := run(decoded.Request)
+		if err != nil || string(data) != "value" || last.Automatic != "source-a" || last.Ref != ref || last.Allowed != nil || prompts != 0 {
+			t.Fatal("automatic lookup not pinned", last, err)
+		}
+	}
+	if _, err := os.Stat(s.path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("automatic access wrote a lease")
+	}
+	grant.Items = []string{"backup://Team/Shared"}
+	if _, err := run(grant); err != nil || prompts != 1 {
+		t.Fatal("protected grant", err)
+	}
+	before := calls
+	for _, ref := range []string{"op://Team/Shared/key", "op://automation/Shared/key", "op://Automation%2fTeam/Shared/key", "op://Automation /Shared/key", "backup://Automation2/id:x/key", "backup://Hidden/id:x/key", "backup://Other/id:x/key", "op://Automation//key", "op://Automation/a/b/c/d"} {
+		if b, err := run(credentialRequest{Op: "read", Ref: ref}); err == nil || len(b) != 0 || calls != before {
+			t.Fatal("reader reached for unauthorized read", ref)
+		}
+	}
+	if _, err := run(credentialRequest{Op: "read", Ref: "backup://Team/id:x/key"}); err != nil || last.Automatic != "" || len(last.Allowed) != 1 || last.Allowed[0] != "backup://Team/id:x" {
+		t.Fatal("protected scope crossed vaults", last, err)
+	}
+	delete(p.Protected, "Team")
+	if _, err := run(credentialRequest{Op: "read", Ref: "backup://Team/id:x/key"}); err == nil {
+		t.Fatal("stale lease overrode policy")
+	}
+	secret := []byte("discard")
+	s.read = func(context.Context, readerQuery) ([]byte, error) { alive = false; return secret, nil }
+	if b, err := run(e.Request); err == nil || len(b) != 0 || !bytes.Equal(secret, make([]byte, len(secret))) {
+		t.Fatal("automatic read survived session exit")
+	}
+}
+
+func TestAutomaticAuthorityInjection(t *testing.T) {
+	for _, key := range []string{"automatic", "Automatic", "allowed"} {
+		request := `{"op":"read","ref":"op://Team/Shared/key","` + key + `":"source-a"}`
+		if _, err := parseCredentialRequest(strings.NewReader(request)); err == nil {
+			t.Fatal("client injected authority", key)
+		}
+		envelope := `{"owner":{"UID":1000,"PID":123,"Start":456,"Name":"omp","Session":"12345678-1234-1234-1234-123456789abc"},"boot":"abcdefab-1234-1234-1234-123456789abc","request":` + request + `}`
+		if _, err := remoteRequest("worker-a", strings.NewReader(envelope)); err == nil {
+			t.Fatal("relay injected authority", key)
+		}
+	}
+	for _, frame := range []string{"-AUTO", "-AUT", "-AUTO+", "-AUTO" + relayTestFrame} {
+		if data, err := readRelayFrame(strings.NewReader(frame), 2); len(data) != 0 || err == nil || (err == errAutomatic) != (frame == "-AUTO") {
+			t.Fatal("incorrect automatic refusal", frame, err)
+		}
+	}
+}

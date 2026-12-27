@@ -218,14 +218,21 @@ def _printable(text):
     return isinstance(text, str) and text.isprintable() and bool(text.strip())
 
 
+def _reference_text(ref):
+    return (_printable(ref) and '\ufffd' not in ref and '"' not in ref
+            and '\\' not in ref and len(ref.encode()) <= 200)
+
+
 def _backup_ref(ref, *, read=False, canonical=False):
-    if (not _printable(ref) or not ref.startswith('backup://') or '"' in ref
-            or '\\' in ref or len(ref.encode()) > 200):
+    if not _reference_text(ref) or not ref.startswith('backup://'):
         return False
     vault, _, item = ref.removeprefix('backup://').partition('/')
-    if not vault.strip() or not item.strip():
+    if not vault or vault != vault.strip() or not item.strip():
         return False
     if read:
+        if item.startswith('id:'):
+            selector, _, field = item.partition('/')
+            return bool(re.fullmatch(r'id:[A-Za-z0-9_-]+', selector) and field.strip())
         title, _, field = item.rpartition('/')
         return bool(title.strip() and field.strip())
     if canonical or item.startswith('id:'):
@@ -234,26 +241,27 @@ def _backup_ref(ref, *, read=False, canonical=False):
 
 
 def _references(assignments):
-    local, connect, backup = {}, {}, {}
+    local, op, backup = {}, {}, {}
     for assignment in assignments:
         variable, sep, path = assignment.partition('=')
         env_name(variable)
-        if not sep or not path or variable in local or variable in connect or variable in backup:
+        if not sep or not path or variable in local or variable in op or variable in backup:
             raise Problem('use one --env VARIABLE=REFERENCE per variable')
         if path.startswith('backup://'):
             if not _backup_ref(path, read=True):
                 raise Problem('expected a printable backup://Vault/Title/field (max 200 bytes)')
             backup[variable] = path
         elif path.startswith('op://'):
-            parts = path.removeprefix('op://').split('/')
-            if len(parts) not in (3, 4) or not path.isprintable() or not all(part.strip() for part in parts):
-                raise Problem('expected op://Vault/Item/[Section/]field')
-            connect[variable] = path
+            parts = path.removeprefix('op://').split('/', 4)
+            if (not _reference_text(path) or len(parts) not in (3, 4)
+                    or not all(part.strip() for part in parts)):
+                raise Problem('expected a printable op://Vault/Item/[Section/]field (max 200 bytes)')
+            op[variable] = path
         elif '://' in path:
             raise Problem('unknown credential source')
         else:
             local[variable] = path
-    return local, connect, backup
+    return local, op, backup
 
 
 def _credential(raw):
@@ -265,18 +273,35 @@ def _credential(raw):
         raise Problem('invalid credential encoding') from None
 
 
-def _connect_host(references):
-    config = Path.home() / '.config/creds'
+def _vault_selector(path):
     try:
-        vault = (config / 'connect-vault').read_text(encoding='utf-8').removesuffix('\n')
+        vault = path.read_text(encoding='utf-8').removesuffix('\n')
     except FileNotFoundError:
-        raise Problem('1Password Connect is not enabled; no ~/.config/creds/connect-vault') from None
-    if not _printable(vault) or vault != vault.strip() or any(c in vault for c in '/\\?#%'):
-        raise Problem('expected one literal vault name or ID in ~/.config/creds/connect-vault')
-    prefix = f'op://{vault}/'
-    if not all(ref.startswith(prefix) for ref in references):
-        raise Problem('reference outside the configured Connect vault')
+        if path.is_symlink():
+            raise Problem(f'missing {path.name} configuration target') from None
+        return None
+    if (not _reference_text(vault) or vault != vault.strip() or '/' in vault
+            or (path.name == 'connect-vault' and any(c in vault for c in '?#%'))):
+        raise Problem(f'expected one literal vault name or ID in ~/.config/creds/{path.name}')
+    return vault
 
+
+def _op_reader(references):
+    config = Path.home() / '.config/creds'
+    broker = _vault_selector(config / 'broker-vault')
+    connect = _vault_selector(config / 'connect-vault')
+    if bool(broker) == bool(connect):
+        raise Problem('configure exactly one of broker-vault or connect-vault in ~/.config/creds')
+    prefix = f'op://{broker or connect}/'
+    if not all(ref.startswith(prefix) for ref in references):
+        raise Problem('reference outside the configured op:// vault')
+    if broker:
+        return _broker_read
+    host = _connect_host(config)
+    return lambda ref: _op_read(ref, host)
+
+
+def _connect_host(config):
     remote = config / 'fleet-ssh'
     try:
         host = remote.read_text(encoding='utf-8').strip()
@@ -335,6 +360,9 @@ def _exchange(op, **fields):
     except OSError:
         raise Problem('backup broker unavailable or timed out; check the local socket. '
                       'Do not retry a grant or switch sources.') from None
+    if op == 'grant' and response == b'-AUTO':
+        raise Problem('Not sent to Flux: read automatic vault items directly in this saved agent session. '
+                      'Review a new selection for protected items only.')
     if op == 'grant' and response == b'-SIZE':
         raise Problem('Not sent to Flux: the items and purpose cannot fit 256 UTF-8 bytes '
                       'even with a shortened purpose. Stop. Fewer items require a new review.')
@@ -355,7 +383,7 @@ def _exchange(op, **fields):
     return response
 
 
-def _approved_read(reference):
+def _broker_read(reference):
     return _credential(_exchange('read', ref=reference))
 
 
@@ -400,20 +428,20 @@ def _grant(args):
 def run(assignments, command):
     if len(command) < 2 or command[0] != '--' or not command[1]:
         raise Problem('expected -- followed by a trusted command')
-    local, connect, backup = _references(assignments)
-    host = _connect_host(connect.values()) if connect else None
+    local, op, backup = _references(assignments)
+    read_op = _op_reader(op.values()) if op else None
     # Never pass resolved values to op.
     values = {}
     if local:
         vault = open_vault(*paths())
         for variable, path in local.items():
             values[variable] = ready(vault, path).password
-    for variable, path in connect.items():
-        values[variable] = _op_read(path, host)
+    for variable, path in op.items():
+        values[variable] = read_op(path)
     for variable, path in backup.items():
-        values[variable] = _approved_read(path)
+        values[variable] = _broker_read(path)
     environment = os.environ | values
-    if connect and 'OP_CONNECT_TOKEN' not in values:
+    if op and 'OP_CONNECT_TOKEN' not in values:
         environment.pop('OP_CONNECT_TOKEN', None)
     os.execvpe(command[1], command[1:], environment)
 

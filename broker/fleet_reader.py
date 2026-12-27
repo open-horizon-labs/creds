@@ -22,8 +22,7 @@ def _name(text):
             and len(text.encode()) <= 200)
 
 
-def _reference(ref):
-    prefix = 'backup://'
+def _reference(ref, prefix='backup://'):
     if not _name(ref) or not ref.startswith(prefix):
         raise ValueError
     vault, _, path = ref[len(prefix):].partition('/')
@@ -64,6 +63,54 @@ def _values(entry):
         if label.startswith('1password ') or label in ('username', 'password', 'notes', 'url'):
             continue
         yield key, value
+
+
+def _source(entry, automatic):
+    attachment, = (a for a in entry.attachments if a.filename == '1password-item.json')
+    item = json.loads(attachment.data, object_pairs_hook=_object)
+    if (item.get('id') != entry.get_custom_property('1Password ID')
+            or item.get('vault', {}).get('id') != automatic
+            # Connect omits state on active items. _Vault independently
+            # requires the exporter's explicit active property.
+            or item.get('state', 'active') not in ('active', 'ACTIVE')
+            or item.get('trashed', False) is not False):
+        raise ValueError
+    return item
+
+
+def _aliases(obj):
+    return {obj.get(k) for k in ('id', 'label', 'name') if obj.get(k)}
+
+
+def _exported_keys(item, section, wanted):
+    # Use the attachment only as an index. Values still come from the same
+    # restricted KeePass fields as a literal backup reference.
+    for index, field in enumerate(item['fields']):
+        purpose = field.get('purpose')
+        if purpose == 'NOTES' or field.get('type') == 'FILE' or 'value' not in field:
+            continue
+        aliases = _aliases(field)
+        if purpose in ('USERNAME', 'PASSWORD'):
+            aliases.add(purpose.lower())
+        if wanted not in aliases:
+            continue
+        group = field.get('section', {})
+        if section is not None:
+            names = _aliases(group)
+            if group.get('id'):
+                for candidate in item.get('sections', []):
+                    if candidate.get('id') == group['id']:
+                        names.update(_aliases(candidate))
+            if section not in names:
+                continue
+        if purpose in ('USERNAME', 'PASSWORD'):
+            # The exporter stores only the first occurrence of each purpose.
+            if sum(f.get('purpose') == purpose for f in item['fields']) != 1:
+                raise ValueError
+            yield purpose.lower()
+        else:
+            label = (group.get('label', '') + ' / ' + field.get('label', field['id'])).strip(' /')
+            yield f'{index} {label}'
 
 
 class _Vault:
@@ -135,7 +182,30 @@ class _Vault:
                 entry, = entries
                 yield entry, key
 
-    def secret(self, path, allowed):
+    def op_secret(self, path, automatic):
+        parts = path.split('/')
+        if len(parts) not in (2, 3) or not all(p.strip() for p in parts):
+            raise ValueError
+        title, wanted = parts[0], parts[-1]
+        if wanted.casefold().startswith('1password ') or wanted.casefold() in (
+                'notes', 'notesplain', 'url', '1password-item.json'):
+            raise ValueError
+        if re.fullmatch('[a-z0-9]{26}', title):
+            entry = self.items.get(title)
+        else:
+            entry, = self.titles.get(title, ())
+        if entry is None:
+            raise ValueError
+        item_id = entry.get_custom_property('1Password ID')
+        if not item_id or self._item(item_id) != entry:
+            raise ValueError
+        item = _source(entry, automatic)
+        section = parts[1] if len(parts) == 3 else None
+        key, = _exported_keys(item, section, wanted)
+        (_, data), = self._fields(entry, 'id:' + item_id, key)
+        return data
+
+    def secret(self, path, allowed, automatic=None):
         if path.startswith('id:'):
             selector, _, key = path.partition('/')
             item_id = selector[3:]
@@ -146,7 +216,11 @@ class _Vault:
                 raise ValueError
             selector = 'id:' + item_id
         entry = self._item(item_id)
-        if entry is None or self.prefix + selector not in allowed:
+        if entry is None:
+            raise ValueError
+        if automatic is not None:
+            _source(entry, automatic)
+        elif self.prefix + selector not in allowed:
             raise ValueError
         (_, data), = self._fields(entry, selector, key)
         return data
@@ -162,6 +236,20 @@ def _secret(db, ref, allowed):
     if group is None or not isinstance(allowed, list):
         raise ValueError
     return _Vault(group).secret(path, allowed)
+
+
+def _automatic(db, ref, automatic):
+    if not _name(automatic) or not _ITEM_ID.fullmatch(automatic):
+        raise ValueError
+    op = isinstance(ref, str) and ref.startswith('op://')
+    vault, path = _reference(ref, 'op://' if op else 'backup://')
+    group = _vaults(db).get(vault)
+    if group is None:
+        raise ValueError
+    reader = _Vault(group)
+    if op:
+        return reader.op_secret(path, automatic)
+    return reader.secret(path, None, automatic)
 
 
 def _open_snapshot():
@@ -188,8 +276,11 @@ def _query(raw):
     request = json.loads(raw.decode('utf-8'), object_pairs_hook=_object)
     if request == {'op': 'catalog'}:
         return json.dumps(_catalog(_open_snapshot()), ensure_ascii=False, separators=(',', ':')).encode()
-    if (not isinstance(request, dict) or request.keys() != {'op', 'ref', 'allowed'}
-            or request['op'] != 'read'):
+    if not isinstance(request, dict) or request.get('op') != 'read':
+        raise ValueError
+    if request.keys() == {'op', 'ref', 'automatic'}:
+        return _automatic(_open_snapshot(), request['ref'], request['automatic'])
+    if request.keys() != {'op', 'ref', 'allowed'}:
         raise ValueError
     allowed = request['allowed']
     if not isinstance(allowed, list) or not 1 <= len(allowed) <= 256:

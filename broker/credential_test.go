@@ -80,13 +80,14 @@ func TestAgentBoundEntitlements(t *testing.T) {
 	}
 	req := requestGrant()
 	req.Method = "desktop"
-	if _, e := s.handleLocked(ctx, s.dir, req); e == nil || prompts != 1 {
+	noPolicy := func() (vaultPolicy, error) { return vaultPolicy{}, nil }
+	if _, e := s.handleLocked(ctx, s.dir, req, noPolicy); e == nil || prompts != 1 {
 		t.Fatal("desktop request reached approval")
 	}
 	fail(s)
 	req.Method = "phone"
 	req.Minutes = 2
-	if _, e := s.handleLocked(ctx, s.dir, req); e != nil {
+	if _, e := s.handleLocked(ctx, s.dir, req, noPolicy); e != nil {
 		t.Fatal(e)
 	}
 	now += 120

@@ -47,11 +47,12 @@ type credentialRequest struct {
 	Method  string   `json:"method"`
 }
 
-// Only the broker constructs Allowed. Never forward unparsed client JSON.
+// Only the broker constructs Allowed or Automatic. Never forward client JSON.
 type readerQuery struct {
-	Op      string   `json:"op"`
-	Ref     string   `json:"ref,omitempty"`
-	Allowed []string `json:"allowed,omitempty"`
+	Op        string   `json:"op"`
+	Ref       string   `json:"ref,omitempty"`
+	Allowed   []string `json:"allowed,omitempty"`
+	Automatic string   `json:"automatic,omitempty"`
 }
 
 type credentialPeer struct {
@@ -173,9 +174,10 @@ func serveCredential(handle func(context.Context, credentialPeer, credentialRequ
 	}
 	data, err := handle(ctx, p, req)
 	defer clear(data)
-	if req.Op == "grant" && errors.Is(err, errPhoneSize) {
-		fmt.Fprintln(os.Stderr, "creds: grant not sent: signed details exceed 256 bytes")
-		return sendSizeRefusal(c)
+	if frame := grantRefusal(req.Op, err); frame != "" {
+		fmt.Fprintln(os.Stderr, "creds: grant not sent:", frame)
+		_, err = io.WriteString(c, frame)
+		return err
 	}
 	if err == nil {
 		err = sendCredential(c, data)
@@ -200,7 +202,7 @@ func localCredential(ctx context.Context, p credentialPeer, req credentialReques
 			return approveGrant(ctx, p.username, scope)
 		},
 	}
-	return session.handleLocked(ctx, grantDir, req)
+	return session.handleLocked(ctx, grantDir, req, loadVaultPolicy)
 }
 
 func parseCredentialRequest(r io.Reader) (credentialRequest, error) {
@@ -224,10 +226,18 @@ func parseCredentialRequest(r io.Reader) (credentialRequest, error) {
 // A negative frame is not a credential. Legacy clients reject it. Send
 // this only for a known pre-dispatch rejection, never for a phone decision.
 const sizeRefusal = "-SIZE"
+const automaticRefusal = "-AUTO"
 
-func sendSizeRefusal(w io.Writer) error {
-	_, err := io.WriteString(w, sizeRefusal)
-	return err
+func grantRefusal(op string, err error) string {
+	if op == "grant" {
+		switch {
+		case errors.Is(err, errPhoneSize):
+			return sizeRefusal
+		case errors.Is(err, errAutomatic):
+			return automaticRefusal
+		}
+	}
+	return ""
 }
 
 func sendCredential(w io.Writer, data []byte) error {

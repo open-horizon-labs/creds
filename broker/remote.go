@@ -82,13 +82,14 @@ func remoteBroker(worker string) error {
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return errRemote
 	}
-	data, err := s.handleLocked(ctx, dir, e.Request)
+	data, err := s.handleLocked(ctx, dir, e.Request, loadVaultPolicy)
 	defer clear(data)
 	if !alive() {
 		return errRemote
 	}
-	if e.Request.Op == "grant" && errors.Is(err, errPhoneSize) {
-		return sendSizeRefusal(os.Stdout)
+	if frame := grantRefusal(e.Request.Op, err); frame != "" {
+		_, err = io.WriteString(os.Stdout, frame)
+		return err
 	}
 	if err != nil {
 		return errRemote

@@ -31,6 +31,20 @@ The socket and account names are protocol defaults, not a requirement to run a p
 3. Supply an export with one direct group per vault and direct entries with unique `1Password ID` and `1Password State` (`active` or `ACTIVE`) custom properties. The reader skips expired, ambiguous or inactive entries. It exposes available username, password and eligible named fields, not notes, URLs or exporter metadata. This is a read-only export adapter, not a writer for arbitrary KeePass databases.
 4. Install [flux-ios-approve](https://github.com/muness/flux-ios-approve) with the root-only `request USER` interface at `/usr/bin/flux-ios-approve`. Pair and enroll the local user (or the dedicated remote approver) and ensure their Flux daemon is reachable. The broker passes a single JSON object with `service` and `source` over stdin. Only exit status zero after verification of those signed fields counts as approval. Each signed field is limited to 256 UTF-8 bytes. The broker shortens only the purpose shown on the phone, marking it with `…`; the digest covers the complete request. A list that cannot fit with a visible purpose is refused before contacting Flux. No PAM or sudo policy change is required. Review notifications are optional and require the verifier's `review-alert USER ID` interface and administrator-configured destination.
 
+## Automatic reads and service keys
+
+Without a policy all agent reads require approval. To restrict the catalog and enable automatic reads, install `/etc/fleet-approvals/vault-policy.json` (root-owned, 0600) on every **broker**, not the relays. For example:
+
+```json
+{"automatic":{"Automation":"upstreamVaultId"},"protected":["Personal"]}
+```
+
+Use the immutable upstream vault ID, never its title, as the value. The reader requires a matching active source item in the export's `1password-item.json` attachment. Missing or ambiguous metadata denies access. The agent still needs a verified session; it does not request a lease for automatic items. Use `backup://` for protected grants. Vaults omitted from an explicit policy are denied. To disable all access, use an empty map and list, not a missing policy.
+
+For a noninteractive consumer, bind a separate key to **one field**, not to a worker. Use the same SSH restrictions as below with `restrict,command="/usr/bin/timeout -k 2s 28s /usr/bin/creds-broker service build"` instead. In a root-owned 0700 `/etc/fleet-approvals/services`, create `build` (0600) containing exactly one `backup://Automation/id:ITEM_ID/FIELD` from the catalog. Only automatic vaults qualify. No command, reference or other input from the client selects the field.
+
+Install `creds-service` at `/usr/local/bin/creds-service` on the consumer. In root-controlled `/etc/creds-service` put `host`, a `known_hosts` pin for the alias `creds-service` and the client key `build` readable only by its service account. Run `creds-service build --env API_TOKEN -- PROGRAM` or capture `creds-service build` directly into a trusted process. Anyone with access to that key can get its field without approval. Use separate Unix accounts for independent trust boundaries; revoke by removing the authorized key.
+
 ## Enroll a worker
 
 Use a distinct, root-only SSH key per worker and pin the broker's host key out of band. On the worker, `/etc/fleet-relay` is root-owned and private (0700): `host` contains a single hostname or IP, `known_hosts` pins the alias `fleet-approvals`, and `id_ed25519` is the worker key (0600). Do not enable agent forwarding.

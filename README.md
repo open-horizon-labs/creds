@@ -60,7 +60,33 @@ only the sources below. Neither is enabled by the installer. Each `--env`
 selects one source; a failed read stops the command without trying another.
 Only the dedicated local vault supports writes, `merge` and `request`.
 
-### Always-allowed 1Password Connect vault
+### Choose one route for `op://` references
+
+Use `op://Vault/Item/field` or `op://Vault/Item/Section/field`. Names are
+literal and case-sensitive. The full reference must be printable, at most
+200 UTF-8 bytes, with no empty parts, double quotes or backslashes. Put
+the exact vault name on one line in **one** of the files below. If both
+files exist, `run` refuses `op://` reads. It checks every reference before
+reading any credentials and strips an inherited `OP_CONNECT_TOKEN` from
+the consumer's environment when resolving `op://` references.
+
+#### Enrolled agents: use the broker
+
+Install the [broker or relay](broker/README.md) separately. For a vault the
+broker administrator has marked automatic, configure the client like this:
+
+```sh
+printf '%s\n' Automation > ~/.config/creds/broker-vault
+creds run --env 'TOKEN=op://Automation/Example/password' -- trusted-program
+```
+
+Run `creds` from a live, saved agent session the broker can verify. It reads
+from the recovery snapshot, not the live 1Password service. The broker
+checks the source vault ID before releasing a value. No phone prompt or
+grant is needed. The client file only selects a route; it cannot grant
+access. The client never runs `op` or falls back to Connect on this route.
+
+#### Standalone clients: use 1Password Connect
 
 Use this only for items that **do not require approval**. Give Connect a
 read-only token scoped to one dedicated vault. On each client put its exact
@@ -83,23 +109,26 @@ Choose how `op read` runs:
   The remote host receives the reference and returns the value over SSH.
   A failed remote read never retries locally.
 
-```sh
-creds run --env 'TOKEN=op://Automation/Example/password' -- trusted-program
-```
+The same `creds run` example works with this configuration. The file
+restricts what the CLI requests, not what another program can do with the
+token. Keep backup unlock secrets and administrator credentials out of
+this vault.
 
-Use `op://Vault/Item/field` or `op://Vault/Item/Section/field`. The vault
-must match the file exactly. When resolving Connect references, `run` does
-not pass an inherited `OP_CONNECT_TOKEN` to the consumer. The file restricts
-what the CLI requests, not what another program can do with the token. Keep
-backup unlock secrets and administrator credentials out of this vault.
-
-### Session grants for read-only backups
+### Read-only backups and session grants
 
 Install the [optional broker or relay](broker/README.md) separately.
 Never use the recovery snapshot as the writable agent vault. `backup://`
 references always go to the local broker socket, even when the vault name
 matches the configured Connect vault. A worker using a relay does not need
 the snapshot or its key.
+
+Broker policy applies to `backup://` reads regardless of the client files:
+
+- **Automatic vault:** In a verified, saved agent session, read an exact
+  `backup://Automation/id:ITEM_ID/password` directly. No grant is needed.
+- **Protected vault:** Get signed approval for the item as described below.
+  `op://` cannot substitute for a protected `backup://` reference.
+- **Unknown vault:** The broker denies access. Do not switch sources.
 
 Run these commands in direct foreground bash tool calls in the same saved
 agent session. A separate shell, background job or helper agent may not
@@ -118,7 +147,7 @@ without approval. Treat it as private, untrusted data. Use the returned
 `backup://Vault/Title` also works. If `grants` cannot verify the session,
 stop. Otherwise reuse an active grant when it covers the item.
 
-For new access, use `entitlement_request` in an interactive omp session.
+For new **protected** access, use `entitlement_request` in an interactive omp session.
 It reviews the scope once and submits the selection to Flux. For example:
 
 ```json
@@ -161,8 +190,8 @@ creds revoke
 A grant permits repeated reads of **all available fields** on the selected
 items in this live session. Other sessions and subagents need their own
 grants. Missing or expired access fails without prompting. `revoke` ends
-all backup grants for this session. Neither expiry nor revocation can
-retrieve values a consumer already received.
+all backup grants for this session. It does not disable automatic access.
+Neither expiry nor revocation can retrieve values a consumer already received.
 
 ## Test
 
