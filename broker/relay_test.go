@@ -75,6 +75,29 @@ func TestRelaySizeRefusalRequiresExactFrame(t *testing.T) {
 	}
 }
 
+func TestRelayRefusalScopeAndEOF(t *testing.T) {
+	for frame, op := range map[string]string{
+		"-FLDS": "read", "-NEED": "read", "-PREP": "grant",
+		"-WAKE": "grant", "-DENY": "grant", "-TIME": "grant",
+	} {
+		for _, input := range []string{frame, frame[:4], frame + "\n", frame + relayTestFrame} {
+			data, err := readRelayFrame(strings.NewReader(input), 2)
+			if len(data) != 0 || err == nil || (input != frame && err != errRelay) {
+				t.Fatalf("bad refusal parsing: %q", input)
+			}
+			for _, request := range []string{"grant", "read", "catalog"} {
+				want := ""
+				if request == op && input == frame {
+					want = frame
+				}
+				if refusalFrame(request, err) != want {
+					t.Fatalf("unexpected %s refusal for %q: %v", request, input, err)
+				}
+			}
+		}
+	}
+}
+
 func TestRelayRejectsPartialOrExtraOutput(t *testing.T) {
 	for _, frame := range []string{"", "+\x00", "-\x00\x00\x00\x02OK", "+\x00\x00\x00\x00", "+\x00\x00\x00\x03ABC", relayTestFrame[:6], relayTestFrame + "\n", relayTestFrame + relayTestFrame} {
 		if data, err := readRelayFrame(strings.NewReader(frame), 2); err == nil || len(data) != 0 {
@@ -109,6 +132,11 @@ func TestRelayWaitsForSuccessAndCancelsDisconnectedCaller(t *testing.T) {
 	cmd.Stdin = strings.NewReader(relayTestFrame)
 	if data, err := exchangeRelay(cmd, p, 2); err == nil || len(data) != 0 {
 		t.Fatal("released output before successful exit")
+	}
+	cmd = exec.CommandContext(t.Context(), "/usr/bin/cat", "-", "/dev/null/missing")
+	cmd.Stdin = strings.NewReader("-DENY")
+	if data, err := exchangeRelay(cmd, p, 2); err != errDeny || len(data) != 0 {
+		t.Fatal("lost exact refusal on unsuccessful exit")
 	}
 	// An inherited socket can outlive the original process without HUP.
 	var exited int

@@ -87,7 +87,7 @@ func remoteBroker(worker string) error {
 	if !alive() {
 		return errRemote
 	}
-	if frame := grantRefusal(e.Request.Op, err); frame != "" {
+	if frame := refusalFrame(e.Request.Op, err); frame != "" {
 		_, err = io.WriteString(os.Stdout, frame)
 		return err
 	}

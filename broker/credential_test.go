@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,80 @@ const testCatalog = `[{"ref":"backup://Team/id:abc","title":"First"},{"ref":"bac
 
 func requestGrant() credentialRequest {
 	return credentialRequest{Op: "grant", Method: "phone", Minutes: 15, Reason: "reconcile invoices", Items: []string{"backup://Team/First", "backup://Team/id:def"}}
+}
+
+func TestReadRefusalsRequireLiveScope(t *testing.T) {
+	now, alive := int64(100), true
+	readerErr := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 73").Run()
+	s := grantSession{
+		dir: t.TempDir(), owner: agentIdentity{Session: "session"},
+		policy: vaultPolicy{Automatic: map[string]string{"Auto": "source"}, Protected: map[string]bool{"Team": true}},
+		alive:  func() bool { return alive },
+		now:    func() (int64, error) { return now, nil },
+		read:   func(context.Context, readerQuery) ([]byte, error) { return nil, readerErr },
+	}
+	check := func(vault, want string) {
+		t.Helper()
+		data, err := s.handle(t.Context(), credentialRequest{Op: "read", Ref: "backup://" + vault + "/First/key"})
+		if err == nil || len(data) != 0 || refusalFrame("read", err) != want {
+			t.Fatalf("%s: got %v, want %q", vault, err, want)
+		}
+	}
+	check("Auto", "-FLDS")
+	check("Team", "-NEED")
+	check("Hidden", "")
+	alive = false
+	check("Team", "")
+	alive = true
+	if err := s.store(leases{"backup://Team/id:abc": {Until: 120}}); err != nil {
+		t.Fatal(err)
+	}
+	check("Team", "-FLDS")
+	if _, err := s.handle(t.Context(), credentialRequest{Op: "read", Ref: "backup://Team/id:def/key"}); err != errNeed {
+		t.Fatalf("unrelated lease obscured missing grant: %v", err)
+	}
+	s.read = func(context.Context, readerQuery) ([]byte, error) { now = 120; return nil, readerErr }
+	check("Team", "")
+	check("Team", "-NEED")
+	now = 100
+	readerErr = exec.CommandContext(t.Context(), "/bin/false").Run()
+	check("Team", "")
+	check("Auto", "")
+}
+
+func TestBadSelectionNeverReachesPhone(t *testing.T) {
+	s := grantSession{
+		dir: t.TempDir(), owner: agentIdentity{Session: "session"},
+		alive: func() bool { return true }, now: func() (int64, error) { return 100, nil },
+		read: func(context.Context, readerQuery) ([]byte, error) { return []byte(testCatalog), nil },
+		consent: func(context.Context, grantScope) error {
+			t.Fatal("invalid selection reached the phone")
+			return nil
+		},
+	}
+	for _, item := range []string{"backup://Team/id:missing", "backup://Team/Duplicate", "backup://Team/id:abc"} {
+		req := requestGrant()
+		req.Items[1] = item
+		if _, err := s.handle(t.Context(), req); refusalFrame("grant", err) != "-PREP" {
+			t.Fatalf("preflight refusal not distinguished: %v", err)
+		}
+	}
+}
+
+func TestApprovalRefusals(t *testing.T) {
+	for code, want := range map[string]string{"70": "-WAKE", "71": "-DENY", "72": "-TIME", "73": "", "1": ""} {
+		exit := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit "+code).Run()
+		s := grantSession{
+			dir: t.TempDir(), owner: agentIdentity{Session: "session"},
+			alive:   func() bool { return true },
+			now:     func() (int64, error) { return 1, nil },
+			read:    func(context.Context, readerQuery) ([]byte, error) { return []byte(testCatalog), nil },
+			consent: func(context.Context, grantScope) error { return approvalResult(exit) },
+		}
+		if data, err := s.handle(t.Context(), requestGrant()); err == nil || len(data) != 0 || refusalFrame("grant", err) != want {
+			t.Fatalf("exit %s: got %v, want %q", code, err, want)
+		}
+	}
 }
 
 func TestAgentBoundEntitlements(t *testing.T) {
@@ -114,8 +189,16 @@ func TestGrantRejectsIncompleteOrUnapprovedScope(t *testing.T) {
 	} {
 		r := requestGrant()
 		change(&r)
-		if b, e := s.handle(t.Context(), r); e == nil || len(b) > 0 {
-			t.Fatal("unexpected grant")
+		want := "-PREP"
+		if prompts != 0 {
+			t.Fatal("unexpected earlier dispatch")
+		}
+		b, e := s.handle(t.Context(), r)
+		if prompts != 0 {
+			want = ""
+		}
+		if e == nil || len(b) > 0 || refusalFrame("grant", e) != want {
+			t.Fatal("unexpected grant result", e)
 		}
 	}
 	if prompts != 1 {

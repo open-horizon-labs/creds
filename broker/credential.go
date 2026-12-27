@@ -174,8 +174,7 @@ func serveCredential(handle func(context.Context, credentialPeer, credentialRequ
 	}
 	data, err := handle(ctx, p, req)
 	defer clear(data)
-	if frame := grantRefusal(req.Op, err); frame != "" {
-		fmt.Fprintln(os.Stderr, "creds: grant not sent:", frame)
+	if frame := refusalFrame(req.Op, err); frame != "" {
 		_, err = io.WriteString(c, frame)
 		return err
 	}
@@ -223,18 +222,37 @@ func parseCredentialRequest(r io.Reader) (credentialRequest, error) {
 	return req, errors.New("unsupported credential operation")
 }
 
-// A negative frame is not a credential. Legacy clients reject it. Send
-// this only for a known pre-dispatch rejection, never for a phone decision.
-const sizeRefusal = "-SIZE"
-const automaticRefusal = "-AUTO"
+var (
+	errFields = errors.New("exact field lookup failed")
+	errNeed   = errors.New("no active grant for item")
+	errPrep   = errors.New("grant scope rejected before dispatch")
+	errWake   = errors.New("phone not connected")
+	errDeny   = errors.New("approval denied")
+	errTime   = errors.New("approval timed out")
+)
 
-func grantRefusal(op string, err error) string {
-	if op == "grant" {
-		switch {
-		case errors.Is(err, errPhoneSize):
-			return sizeRefusal
-		case errors.Is(err, errAutomatic):
-			return automaticRefusal
+// Negative replies contain only a fixed five-byte frame followed by EOF.
+// Never relay an error string or interpret an unknown failure as retryable.
+var refusals = [...]struct {
+	op, frame string
+	err       error
+}{
+	{"read", "-FLDS", errFields},
+	{"read", "-NEED", errNeed},
+	{"grant", "-SIZE", errPhoneSize},
+	{"grant", "-AUTO", errAutomatic},
+	{"grant", "-PREP", errPrep},
+	{"grant", "-WAKE", errWake},
+	{"grant", "-DENY", errDeny},
+	{"grant", "-TIME", errTime},
+}
+
+func refusalFrame(op string, err error) string {
+	if err != nil {
+		for _, r := range refusals {
+			if op == r.op && errors.Is(err, r.err) {
+				return r.frame
+			}
 		}
 	}
 	return ""

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -123,14 +124,14 @@ func resolveScope(agent agentIdentity, req credentialRequest, data []byte) (gran
 				continue
 			}
 			if found != "" || !validText(item.Ref, 200) || !validText(item.Title, 512) {
-				return scope, errors.New("ambiguous or invalid catalog item")
+				return scope, errPrep
 			}
 			found = item.Ref
 			fields = item.Fields
 			label = fmt.Sprintf("%q (%s)", vault+"/"+item.Title, id)
 		}
 		if found == "" || seen[found] {
-			return scope, errors.New("unknown or duplicate item")
+			return scope, errPrep
 		}
 		seen[found] = true
 		scope.Refs = append(scope.Refs, found)
@@ -304,7 +305,7 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 		}
 	case "grant":
 		if len(r.Items) == 0 || len(r.Items) > 32 || !validText(r.Reason, 512) || r.Minutes < 1 || r.Minutes > 240 || r.Method != "phone" {
-			return nil, denied
+			return nil, errPrep
 		}
 		for _, item := range r.Items {
 			name := backupVault(item)
@@ -312,7 +313,7 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 				return nil, errAutomatic
 			}
 			if !s.policy.protected(name) {
-				return nil, denied
+				return nil, errPrep
 			}
 		}
 	}
@@ -345,7 +346,7 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 		}
 		scope, err := resolveScope(s.owner, r, data)
 		if err != nil {
-			return nil, err
+			return nil, errPrep
 		}
 		if err := s.consent(ctx, scope); err != nil {
 			return nil, fmt.Errorf("credential consent: %w", err)
@@ -369,7 +370,16 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 		return []byte(fmt.Sprintf("Granted %d items to %s for %d minutes", len(scope.Refs), s.owner, scope.Minutes)), nil
 	case "read":
 		if len(m) == 0 {
-			return nil, denied
+			return nil, errNeed
+		}
+		// A lease for a different item in the same vault does not cover
+		// this read. Titles can contain slashes; only split canonical IDs.
+		prefix := "backup://" + vault + "/"
+		if path := strings.TrimPrefix(r.Ref, prefix); strings.HasPrefix(path, "id:") {
+			id, _, _ := strings.Cut(path, "/")
+			if _, ok := m[prefix+id]; !ok {
+				return nil, errNeed
+			}
 		}
 		q := readerQuery{Op: "read", Ref: r.Ref, Allowed: make([]string, 0, len(m))}
 		for id := range m {
@@ -383,9 +393,19 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 func (s grantSession) readSecret(ctx context.Context, q readerQuery, grants leases) ([]byte, error) {
 	denied := errors.New("credential request not authorized")
 	data, err := s.read(ctx, q)
-	if err != nil || len(data) == 0 || len(data) > maxSecret || ctx.Err() != nil || !s.alive() {
+	if ctx.Err() != nil || !s.alive() {
 		clear(data)
 		return nil, denied
+	}
+	if err != nil || len(data) == 0 || len(data) > maxSecret {
+		clear(data)
+		// Only the reader knows whether the item was authorized and the
+		// exact field failed. A different item in this vault may be granted.
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() != 73 || len(data) != 0 {
+			return nil, denied
+		}
+		err = errFields
 	}
 	if len(grants) != 0 {
 		end, err := s.now()
@@ -402,5 +422,5 @@ func (s grantSession) readSecret(ctx context.Context, q readerQuery, grants leas
 			}
 		}
 	}
-	return data, nil
+	return data, err
 }

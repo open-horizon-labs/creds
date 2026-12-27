@@ -99,9 +99,18 @@ static BOOL watch(int queue, uintptr_t id, int16_t filter, uint32_t flags) {
     return kevent(queue, &event, 1, NULL, 0, NULL) == 0;
 }
 
-// Keep SSH alive only while the peer and harness remain alive. Drain exactly
-// one frame, withholding it until SSH exits cleanly and identity is rechecked.
-static BOOL exchange(int queue, NSData *json, NSMutableData *reply, size_t limit, BOOL grant) {
+static BOOL refusal(NSString *op, const uint8_t *header) {
+    if ([op isEqual:@"read"])
+        return !memcmp(header, "-FLDS", 5) || !memcmp(header, "-NEED", 5);
+    return [op isEqual:@"grant"] &&
+        (!memcmp(header, "-SIZE", 5) || !memcmp(header, "-AUTO", 5) ||
+         !memcmp(header, "-PREP", 5) || !memcmp(header, "-WAKE", 5) ||
+         !memcmp(header, "-DENY", 5) || !memcmp(header, "-TIME", 5));
+}
+
+// Drain exactly one frame while the peer and harness remain alive.
+// Positive replies require a clean SSH exit; refusals never carry data.
+static BOOL exchange(int queue, NSData *json, NSMutableData *reply, size_t limit, NSString *op) {
     int in[2], out[2];
     if (pipe(in) || pipe(out) || fcntl(in[1], F_SETFL, O_NONBLOCK) ||
         !watch(queue, in[1], EVFILT_WRITE, 0) || !watch(queue, out[0], EVFILT_READ, 0)) return NO;
@@ -143,8 +152,8 @@ static BOOL exchange(int queue, NSData *json, NSMutableData *reply, size_t limit
             if (received == 5) {
                 uint32_t length;
                 const uint8_t *header = reply.bytes;
-                // A fixed pre-dispatch refusal has no body. Still require EOF.
-                if (grant && (!memcmp(header, "-SIZE", 5) || !memcmp(header, "-AUTO", 5))) continue;
+                // A fixed refusal has no body. Still require EOF.
+                if (header[0] == '-' && refusal(op, header)) continue;
                 memcpy(&length, header + 1, sizeof(length));
                 length = ntohl(length);
                 if (header[0] != '+' || !length || length > limit) goto deny;
@@ -153,7 +162,8 @@ static BOOL exchange(int queue, NSData *json, NSMutableData *reply, size_t limit
         }
     }
     int status;
-    return waitpid(ssh, &status, 0) == ssh && WIFEXITED(status) && !WEXITSTATUS(status);
+    return waitpid(ssh, &status, 0) == ssh &&
+        (reply.length == 5 || (WIFEXITED(status) && !WEXITSTATUS(status)));
 deny:
     kill(ssh, SIGKILL);
     waitpid(ssh, NULL, 0);
@@ -204,7 +214,7 @@ static BOOL relay(void) {
     alarm(0);
     NSMutableData *reply = [NSMutableData dataWithLength:5];
     size_t limit = [req[@"op"] isEqual:@"read"] ? 1 << 20 : 16 << 20;
-    BOOL ok = exchange(queue, json, reply, limit, [req[@"op"] isEqual:@"grant"]);
+    BOOL ok = exchange(queue, json, reply, limit, req[@"op"]);
     alarm(5);
     ok = ok && [owner isEqual:agentForPeer(token, ompPath, &current, catalog, NO)] && current == peerStart;
     for (size_t sent = 0; ok && sent < reply.length;) {
