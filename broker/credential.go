@@ -29,8 +29,8 @@ const (
 	maxSecret        = 1 << 20
 )
 
-// Socket and forced-command clients receive either a complete successful
-// frame or EOF. Upstream errors can include private item metadata.
+// Never pass arbitrary upstream errors to the client or journal: they
+// can contain private item metadata.
 func finish(err error) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "creds: request refused")
@@ -173,6 +173,10 @@ func serveCredential(handle func(context.Context, credentialPeer, credentialRequ
 	}
 	data, err := handle(ctx, p, req)
 	defer clear(data)
+	if req.Op == "grant" && errors.Is(err, errPhoneSize) {
+		fmt.Fprintln(os.Stderr, "creds: grant not sent: signed details exceed 256 bytes")
+		return sendSizeRefusal(c)
+	}
 	if err == nil {
 		err = sendCredential(c, data)
 	}
@@ -215,6 +219,15 @@ func parseCredentialRequest(r io.Reader) (credentialRequest, error) {
 		return req, nil
 	}
 	return req, errors.New("unsupported credential operation")
+}
+
+// A negative frame is not a credential. Legacy clients reject it. Send
+// this only for a known pre-dispatch rejection, never for a phone decision.
+const sizeRefusal = "-SIZE"
+
+func sendSizeRefusal(w io.Writer) error {
+	_, err := io.WriteString(w, sizeRefusal)
+	return err
 }
 
 func sendCredential(w io.Writer, data []byte) error {

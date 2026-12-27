@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 const testCatalog = `[{"ref":"backup://Team/id:abc","title":"First"},{"ref":"backup://Team/id:def","title":"Second"},{"ref":"backup://Team/id:ghi","title":"Duplicate"},{"ref":"backup://Team/id:jkl","title":"Duplicate"}]`
@@ -155,9 +156,53 @@ func TestPhoneRequestBindsGrant(t *testing.T) {
 			t.Fatal("changed scope did not change the signed fields", err)
 		}
 	}
-	s.Reason = strings.Repeat("x", 256)
-	if _, _, err := s.phoneMessage(); err == nil {
-		t.Fatal("overlong prompt truncated")
+	s.Labels = append(s.Labels, strings.Repeat("x", 256))
+	if _, _, err := s.phoneMessage(); !errors.Is(err, errPhoneSize) {
+		t.Fatal("overlong item list must not be hidden")
+	}
+}
+
+func TestPhoneDetailsByteBudget(t *testing.T) {
+	// This shape used to take 269 bytes when session and purpose shared
+	// the same field. Keep both the full reason and the exact item label.
+	s := grantScope{
+		Agent:  agentIdentity{Name: "omp", Session: "12345678-1234-1234-1234-123456789abc"},
+		Worker: "worker-a", Minutes: 15,
+		Reason: strings.Repeat("é", 61), Labels: []string{strings.Repeat("x", 61)},
+	}
+	title, body, err := s.phoneMessage()
+	if err != nil || !strings.Contains(title, "worker-a / omp session 12345678-123") ||
+		!strings.Contains(body, s.Reason) || !strings.Contains(body, s.Labels[0]) {
+		t.Fatal("lost scope on a valid request", err)
+	}
+	s.Reason += strings.Repeat("a", 256-len(body))
+	if _, details, err := s.phoneMessage(); err != nil || len(details) != 256 {
+		t.Fatal("exactly 256 bytes must fit", err)
+	}
+	s.Reason += "a"
+	original := s.Reason
+	_, shortened, err := s.phoneMessage()
+	if err != nil || len(shortened) > 256 || !strings.Contains(shortened, `…"`) ||
+		!strings.Contains(shortened, s.Labels[0]) || s.Reason != original {
+		t.Fatal("257-byte details should shorten only the displayed purpose", err)
+	}
+	s.Reason = original[:len(original)-1] + "b"
+	_, changed, err := s.phoneMessage()
+	before, hash, _ := strings.Cut(shortened, "Request: ")
+	after, otherHash, _ := strings.Cut(changed, "Request: ")
+	if err != nil || before != after || hash == otherHash {
+		t.Fatal("a hidden suffix change must change the signed digest", err)
+	}
+}
+
+func TestPhonePurposeQuotesAndUTF8(t *testing.T) {
+	for _, reason := range []string{`an "escaped" path \ followed by a long explanation`, strings.Repeat("界é", 30)} {
+		for size := 10; size <= 40; size++ {
+			got, err := phonePurpose(reason, size)
+			if err != nil || len(got) > size || !utf8.ValidString(got) || !strings.HasSuffix(got, `…"`) {
+				t.Fatalf("invalid shortened purpose at %d bytes: %q (%v)", size, got, err)
+			}
+		}
 	}
 }
 

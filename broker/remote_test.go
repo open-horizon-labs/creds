@@ -59,8 +59,8 @@ func TestRemoteSourceAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Worker, s.Boot = name, e.Boot
-	_, first, err := s.phoneMessage()
-	if err != nil || !strings.Contains(first, name) {
+	title, first, err := s.phoneMessage()
+	if err != nil || !strings.Contains(title, name) || !strings.Contains(title, e.Owner.Session[:12]) {
 		t.Fatal("phone must show the authenticated worker", err)
 	}
 	s.Boot = "bbbbbbbb-1234-1234-1234-123456789abc"

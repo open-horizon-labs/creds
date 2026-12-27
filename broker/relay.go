@@ -101,11 +101,11 @@ func forwardCredential(ctx context.Context, p credentialPeer, req credentialRequ
 		limit = maxSecret
 	}
 	data, err := exchangeRelay(cmd, p, limit)
-	if err != nil || !p.alive() || ctx.Err() != nil {
+	if !p.alive() || ctx.Err() != nil {
 		clear(data)
 		return nil, errRelay
 	}
-	return data, nil
+	return data, err
 }
 
 func validRelayHost(host string) bool {
@@ -142,22 +142,31 @@ func exchangeRelay(cmd *exec.Cmd, p credentialPeer, limit int) ([]byte, error) {
 		connected <- ok
 	}()
 	data, err := readRelayFrame(out, limit)
-	if err != nil {
+	if err != nil && err != errPhoneSize {
 		cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
-	if !<-connected || waitErr != nil || err != nil {
+	if !<-connected || waitErr != nil {
 		clear(data)
 		return nil, errRelay
 	}
-	return data, nil
+	return data, err
 }
 
 // Require exactly one complete frame and EOF. sendCredential checks the
 // payload before writing even the first header byte to the local socket.
 func readRelayFrame(r io.Reader, limit int) ([]byte, error) {
 	var header [5]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil || header[0] != '+' {
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, errRelay
+	}
+	if string(header[:]) == sizeRefusal {
+		if _, err := io.ReadFull(r, header[:1]); err == io.EOF {
+			return nil, errPhoneSize
+		}
+		return nil, errRelay
+	}
+	if header[0] != '+' {
 		return nil, errRelay
 	}
 	n := binary.BigEndian.Uint32(header[1:])

@@ -335,6 +335,9 @@ def _exchange(op, **fields):
     except OSError:
         raise Problem('backup broker unavailable or timed out; check the local socket. '
                       'Do not retry a grant or switch sources.') from None
+    if op == 'grant' and response == b'-SIZE':
+        raise Problem('Not sent to Flux: the items and purpose cannot fit 256 UTF-8 bytes '
+                      'even with a shortened purpose. Stop. Fewer items require a new review.')
     if (not 5 < len(response) <= limit or not response.startswith(b'+')
             or int.from_bytes(response[1:5], 'big') != len(response) - 5):
         if op == 'status':
@@ -345,8 +348,7 @@ def _exchange(op, **fields):
             raise Problem('backup catalog unavailable or invalid; check the broker reader. '
                           'Do not switch credential sources.')
         if op == 'grant':
-            raise Problem('phone grant denied or invalid; signed details must fit 256 bytes. '
-                          'Stop; do not retry or switch approval methods.')
+            raise Problem('No signed phone approval confirmed. Stop; do not retry or switch approval methods.')
         raise Problem(f'backup {op} denied or invalid response. Stop; check ~/.local/bin/creds grants '
                       'in the same agent session. Do not retry through op.')
     del response[:5]
