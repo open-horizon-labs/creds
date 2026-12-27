@@ -18,7 +18,7 @@ static NSDictionary *request(void) {
     }
     if (!n || n == sizeof(buf) || ![[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding]) return nil;
     NSDictionary *req = object([NSData dataWithBytesNoCopy:buf length:n freeWhenDone:NO]);
-    if (![@[@"catalog", @"status", @"grant", @"read", @"revoke", @"remind"] containsObject:req[@"op"]]) return nil;
+    if (![@[@"catalog", @"status", @"grant", @"read", @"revoke", @"remind", @"observe"] containsObject:req[@"op"]]) return nil;
     for (NSString *key in req) {
         id field = req[key];
         if ([key isEqual:@"items"]) {

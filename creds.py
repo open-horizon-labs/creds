@@ -379,23 +379,77 @@ def _vault_selector(path):
         if path.is_symlink():
             raise Problem(f'missing {path.name} configuration target') from None
         return None
+    except (OSError, UnicodeError):
+        raise Problem(f'cannot read ~/.config/creds/{path.name}') from None
     if (not _reference_text(vault) or vault != vault.strip() or '/' in vault
             or (path.name == 'connect-vault' and any(c in vault for c in '?#%'))):
         raise Problem(f'expected one literal vault name or ID in ~/.config/creds/{path.name}')
     return vault
 
 
+def _vault_routes(config):
+    automatic = _vault_selector(config / 'broker-vault')
+    protected = _vault_selector(config / 'protected-broker-vault')
+    connect = _vault_selector(config / 'connect-vault')
+    if sum(map(bool, (automatic, protected, connect))) > 1:
+        raise Problem('conflicting vault selectors in ~/.config/creds; configure only one route')
+    return automatic, protected, connect
+
+
+def _protected_refs(vault, references):
+    """Resolve the whole batch against one catalog before reading any value."""
+    wanted = {}
+    for ref in references:
+        _, title, *parts = ref.removeprefix('op://').split('/')
+        label = re.sub(r'^[0-9]+ ', '', parts[-1]).strip().casefold()
+        if (re.fullmatch('[a-z0-9]{26}', title) or label.startswith('1password ')
+                or label in ('notes', 'notesplain', 'url', '1password-item.json')):
+            raise Problem('unsupported protected op:// reference; check the exact catalog item and field')
+        wanted.setdefault(title, []).append((ref, parts))
+
+    resolved = {}
+    seen = set()
+    prefix = f'backup://{vault}/'
+    for item, title, fields in _catalog_rows():
+        if not item.startswith(prefix):
+            continue
+        if item in seen:
+            raise Problem('ambiguous backup catalog entry')
+        seen.add(item)
+        if title not in wanted:
+            continue
+        for ref, parts in wanted[title]:
+            if ref in resolved:
+                raise Problem('ambiguous protected item title; use the exact backup:// catalog ID')
+            name = ' / '.join(parts)
+            matches = []
+            for field in fields:
+                unnumbered = re.sub(r'^[0-9]+ ', '', field)
+                if (name == field or name == unnumbered
+                        or (len(parts) == 1 and name == unnumbered.rpartition(' / ')[2])):
+                    matches.append(field)
+            if len(matches) != 1:
+                raise Problem('missing or ambiguous protected field; check the exact backup:// catalog field')
+            resolved[ref] = item + '/' + matches[0]
+    if not all(ref in resolved for ref in references):
+        raise Problem('protected item not found; check the exact backup:// catalog ID')
+    return resolved
+
+
 def _op_reader(references):
     config = Path.home() / '.config/creds'
-    broker = _vault_selector(config / 'broker-vault')
-    connect = _vault_selector(config / 'connect-vault')
-    if bool(broker) == bool(connect):
-        raise Problem('configure exactly one of broker-vault or connect-vault in ~/.config/creds')
-    prefix = f'op://{broker or connect}/'
+    automatic, protected, connect = _vault_routes(config)
+    vault = automatic or protected or connect
+    if not vault:
+        raise Problem('configure broker-vault, protected-broker-vault or connect-vault in ~/.config/creds')
+    prefix = f'op://{vault}/'
     if not all(ref.startswith(prefix) for ref in references):
         raise Problem('reference outside the configured op:// vault')
-    if broker:
+    if automatic:
         return _broker_read
+    if protected:
+        resolved = _protected_refs(protected, set(references))
+        return lambda ref: _broker_read(resolved[ref])
     host = _connect_host(config)
     return lambda ref: _op_read(ref, host)
 
@@ -459,6 +513,8 @@ def _exchange(op, *, allow_missing_grant=False, **fields):
     except OSError:
         raise Problem('backup broker unavailable or timed out; check the local socket. '
                       'Do not retry a grant or switch sources.') from None
+    if op == 'observe' and response == b'-DENY':
+        raise Problem('Observation denied. Stop; do not retry or switch sources.')
     if op == 'grant' and response == b'-AUTO':
         raise Problem('Not sent to Flux: read automatic vault items directly in this saved agent session. '
                       'Review a new selection for protected items only.')
@@ -481,6 +537,8 @@ def _exchange(op, *, allow_missing_grant=False, **fields):
         raise Problem('Flux approval timed out. No signed approval. Stop; do not retry or switch sources.')
     if (not 5 < len(response) <= limit or not response.startswith(b'+')
             or int.from_bytes(response[1:5], 'big') != len(response) - 5):
+        if op == 'observe':
+            raise Problem('Observation unavailable or refused. Stop; do not retry or switch sources.')
         if op == 'status':
             raise Problem('cannot verify backup access. Run ~/.local/bin/creds grants as a direct '
                           'foreground bash tool call in the same saved agent session, not through '
@@ -525,7 +583,20 @@ def _catalog(query):
             print(ref, title, *fields, sep='\t')
 
 
-def _ssh_lookup(config, target, vault):
+def _observe(name):
+    if not re.fullmatch('[a-z][a-z0-9-]{0,47}', name):
+        raise Problem('expected a lowercase operation name beginning with a letter (1–48 letters, digits or hyphens)')
+    data = _exchange('observe', ref=name)
+    try:
+        result = json.loads(data.decode())
+        if not isinstance(result, dict):
+            raise ValueError
+        print(json.dumps(result, allow_nan=False, separators=(',', ':')))
+    except (ValueError, RecursionError):
+        raise Problem('Invalid observation response. Stop; do not retry or switch sources.') from None
+
+
+def _ssh_lookup(config, target, automatic, protected_vault):
     def unique(pairs):
         values = dict(pairs)
         if len(values) != len(pairs):
@@ -552,7 +623,8 @@ def _ssh_lookup(config, target, vault):
         if (not re.fullmatch(r'[A-Za-z0-9._-]+@[A-Za-z0-9._-]+', account)
                 or set(pin) != {'fingerprint', field}
                 or not fingerprint(pin['fingerprint']) or not _backup_ref(pin[field], canonical=True)
-                or pin[field].startswith(f'backup://{vault}/') == protected):
+                or (protected and automatic and pin[field].startswith(f'backup://{automatic}/'))
+                or (not protected and not pin[field].startswith(f'backup://{automatic or protected_vault}/'))):
             raise Problem('invalid SSH pin; use item for automatic access or protected_item for a protected vault')
         if target in (account, pin['fingerprint']):
             candidates.add((pin['fingerprint'], pin[field]))
@@ -568,12 +640,14 @@ def _ssh_lookup(config, target, vault):
 def _ssh_key(target):
     """Only look outside the automatic vault for an explicit protected pin."""
     config = Path.home() / '.config/creds'
-    vault = _vault_selector(config / 'broker-vault')
-    if not vault:
-        raise Problem('SSH fingerprint lookup requires a configured automatic broker vault')
-    fingerprint, pinned = _ssh_lookup(config, target, vault)
+    vault, protected_vault, _ = _vault_routes(config)
+    if not (vault or protected_vault):
+        raise Problem('SSH fingerprint lookup requires a configured broker vault')
+    fingerprint, pinned = _ssh_lookup(config, target, vault, protected_vault)
+    if protected_vault and not pinned:
+        raise Problem('protected SSH lookup requires an explicit pin; do not guess by title')
     automatic = f'backup://{vault}/'
-    protected = pinned is not None and not pinned.startswith(automatic)
+    protected = not vault or (pinned is not None and not pinned.startswith(automatic))
     match = None
     for ref, _, fields in _catalog_rows():
         if pinned and ref != pinned:
@@ -630,9 +704,9 @@ def _preflight(items):
     if len(requested) != len(items):
         raise Problem('preflight: DUPLICATE: Include each item only once.')
     try:
-        automatic = _vault_selector(Path.home() / '.config/creds/broker-vault')
-    except (Problem, OSError, UnicodeError):
-        raise Problem('preflight: CONFIG: Stop and check the broker-vault configuration.') from None
+        automatic, _, _ = _vault_routes(Path.home() / '.config/creds')
+    except Problem:
+        raise Problem('preflight: CONFIG: Stop and check the vault selectors in ~/.config/creds.') from None
     if automatic and any(item.startswith(f'backup://{automatic}/') for item in items):
         raise Problem('preflight: AUTO: Remove automatic vault items and read them directly in this saved session.')
     try:
@@ -774,6 +848,8 @@ def main():
             p.add_argument('--json-stdin', action='store_true')
     p = commands.add_parser('catalog', help='search item refs, titles and field names (optional backup broker)')
     p.add_argument('query', nargs='?', default='')
+    p = commands.add_parser('observe', help='run a fixed broker observation and print its JSON result')
+    p.add_argument('name', metavar='NAME')
     p = commands.add_parser('ssh-key', help='verify a pinned client key or find an automatic key by fingerprint')
     p.add_argument('target', help='pinned user@host or SHA256 fingerprint from a trusted client-key record')
     p = commands.add_parser('preflight', help='validate a proposed grant and show only its catalog rows')
@@ -795,6 +871,8 @@ def main():
         return run(args.env, args.command)
     if args.action == 'catalog':
         return _catalog(args.query)
+    if args.action == 'observe':
+        return _observe(args.name)
     if args.action == 'ssh-key':
         return _ssh_key(args.target)
     if args.action == 'preflight':

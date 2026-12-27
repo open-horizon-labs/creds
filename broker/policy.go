@@ -19,6 +19,7 @@ import (
 type vaultPolicy struct {
 	Automatic map[string]string
 	Protected map[string]bool
+	Services  map[string]string // Protected vault pins for forced service commands only.
 }
 
 var errVaultPolicy = errors.New("invalid credential vault policy")
@@ -80,29 +81,34 @@ func parseVaultPolicy(b []byte) (vaultPolicy, error) {
 	if !utf8.Valid(b) || !take('{') {
 		return vaultPolicy{}, errVaultPolicy
 	}
+	ids := make(map[string]bool)
 	for d.More() {
 		key, err := d.Token()
 		if err != nil {
 			return vaultPolicy{}, errVaultPolicy
 		}
 		switch key {
-		case "automatic":
-			if p.Automatic != nil || !take('{') {
+		case "automatic", "services":
+			if !take('{') || (key == "automatic" && p.Automatic != nil) || (key == "services" && p.Services != nil) {
 				return vaultPolicy{}, errVaultPolicy
 			}
-			p.Automatic = make(map[string]string)
-			ids := make(map[string]bool)
+			pins := make(map[string]string)
 			for d.More() {
 				k, err := d.Token()
 				name, ok := k.(string)
 				var id string
-				if err != nil || !ok || !validVault(name) || p.Automatic[name] != "" || d.Decode(&id) != nil || !sourceID.MatchString(id) || ids[id] {
+				if err != nil || !ok || !validVault(name) || pins[name] != "" || d.Decode(&id) != nil || !sourceID.MatchString(id) || ids[id] {
 					return vaultPolicy{}, errVaultPolicy
 				}
-				p.Automatic[name], ids[id] = id, true
+				pins[name], ids[id] = id, true
 			}
 			if !take('}') {
 				return vaultPolicy{}, errVaultPolicy
+			}
+			if key == "automatic" {
+				p.Automatic = pins
+			} else {
+				p.Services = pins
 			}
 		case "protected":
 			var names []string
@@ -125,6 +131,11 @@ func parseVaultPolicy(b []byte) (vaultPolicy, error) {
 	}
 	for name := range p.Automatic {
 		if p.Protected[name] {
+			return vaultPolicy{}, errVaultPolicy
+		}
+	}
+	for name := range p.Services {
+		if !p.Protected[name] {
 			return vaultPolicy{}, errVaultPolicy
 		}
 	}

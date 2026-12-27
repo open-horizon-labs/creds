@@ -41,10 +41,27 @@ Without a policy all agent reads require approval. To restrict the catalog and e
 
 Use the immutable upstream vault ID, never its title, as the value. The reader requires a matching active source item in the export's `1password-item.json` attachment. Missing or ambiguous metadata denies access. The agent still needs a verified session; it does not request a lease for automatic items. Use `backup://` for protected grants. Vaults omitted from an explicit policy are denied. To disable all access, use an empty map and list, not a missing policy.
 
-For a noninteractive consumer, bind a separate key to **one field**, not to a worker. Use the same SSH restrictions as below with `restrict,command="/usr/bin/timeout -k 2s 28s /usr/bin/creds-broker service build"` instead. In a root-owned 0700 `/etc/fleet-approvals/services`, create `build` (0600) containing exactly one `backup://Automation/id:ITEM_ID/FIELD` from the catalog. Only automatic vaults qualify. No command, reference or other input from the client selects the field.
+For a noninteractive consumer, bind a separate key to **one field**, not to a worker. Use the same SSH restrictions as below with `restrict,command="/usr/bin/timeout -k 2s 28s /usr/bin/creds-broker service build"` instead. In a root-owned 0700 `/etc/fleet-approvals/services`, create `build` (0600) containing exactly one `backup://Automation/id:ITEM_ID/FIELD` from the catalog. No command, reference or other input from the client selects the field.
+
+Existing `automatic` vaults continue to support both sessions and services. To authorize enrolled services without granting ordinary sessions any automatic reads, move the vault pin to `services` and list the vault in `protected`:
+
+```json
+{"automatic":{},"protected":["Automation","Personal"],"services":{"Automation":"upstreamVaultId"}}
+```
+
+Use `protected-broker-vault` in place of `broker-vault` on clients that need protected `op://` aliases. Upgrade brokers before switching policies. A malformed policy fails closed. This configuration does not affect standalone KeePass installations.
 
 Install `creds-service` at `/usr/local/bin/creds-service` on the consumer. In root-controlled `/etc/creds-service` put `host`, a `known_hosts` pin for the alias `creds-service` and the client key `build` readable only by its service account. Run `creds-service build --env API_TOKEN -- PROGRAM` or capture `creds-service build` directly into a trusted process. Anyone with access to that key can get its field without approval. Use separate Unix accounts for independent trust boundaries; revoke by removing the authorized key.
 
+## Optional status operations
+
+`creds observe NAME` returns a status or counts, never a credential. Install only reviewed, fixed-target read-only Python adapters in `/usr/local/libexec/creds-observe/NAME` and a root-owned `/etc/fleet-observe/NAME.policy` containing exactly three lines: mode, complete effect and operator-approved objective. No policy means no access. Use a dedicated unprivileged `fleet-observe` account; keep programs, parents and configuration root-controlled. Adapters receive only `NAME`, no user arguments or environment. Do not install generic HTTP or command adapters.
+
+- `any`: any verified session can run the observation. No model call.
+- `shadow`: same permission as `any`; record the independent verdict without enforcing it. Use **only** on already-safe observations.
+- `delegated`: only `allow` permits the exact observation. Cache for five minutes from the original decision window, bound to the rule and session; `creds revoke` clears it. Unknown, timeout or denial is not a request for a credential.
+
+For review, install `creds-review` at `/usr/local/libexec/creds-review` with a separate unprivileged `fleet-review` account. Set `/etc/fleet-observe/review.json` to `{"url":"http://127.0.0.1:8080/v1/chat/completions","model":"local-model"}`. Optional `token_file` must be under `/etc/fleet-observe/`. Files must be root-owned, readable only by root and the review group. Use a trusted network or authenticated tunnel. Only the fixed policy text is sent; the reviewer does not see the conversation, agent claims, results, or vault. This assesses an operator-defined objective, not inferred user intent. Check `journalctl -t creds-observe` before enabling delegation. No review can issue a vault grant.
 ## Enroll a worker
 
 Use a distinct, root-only SSH key per worker and pin the broker's host key out of band. On the worker, `/etc/fleet-relay` is root-owned and private (0700): `host` contains a single hostname or IP, `known_hosts` pins the alias `fleet-approvals`, and `id_ed25519` is the worker key (0600). Do not enable agent forwarding.

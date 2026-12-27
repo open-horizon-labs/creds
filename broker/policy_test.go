@@ -28,6 +28,21 @@ func TestVaultPolicyParsing(t *testing.T) {
 		`{"automatic":{"A/B":"a"},"protected":[]}`,
 		`{"automatic":{"A ":"a"},"protected":[]}`,
 		`{"automatic":{},"protected":["\ud800"]}`,
+		`{"services":{"A":"a"},"protected":["A"]}`,
+		`{"automatic":{},"services":{}}`,
+		`{"automatic":{},"protected":[],"Services":{}}`,
+		`{"automatic":{},"protected":[],"services":null}`,
+		`{"automatic":{},"protected":[],"services":[]}`,
+		`{"automatic":{},"protected":[],"services":{},"services":{}}`,
+		`{"automatic":{},"protected":["A"],"services":{"A":"a","\u0041":"b"}}`,
+		`{"automatic":{},"protected":["A","B"],"services":{"A":"a","B":"a"}}`,
+		`{"automatic":{"A":"a"},"protected":["B"],"services":{"B":"a"}}`,
+		`{"services":{"B":"a"},"automatic":{"A":"a"},"protected":["B"]}`,
+		`{"automatic":{"A":"a"},"protected":[],"services":{"A":"b"}}`,
+		`{"automatic":{},"protected":["A"],"services":{"a":"a"}}`,
+		`{"automatic":{},"protected":["A"],"services":{"A":null}}`,
+		`{"automatic":{},"protected":["A"],"services":{"A":""}}`,
+		`{"automatic":{},"protected":["A"],"services":{"A":"a/b"}}`,
 	} {
 		if _, err := parseVaultPolicy([]byte(bad)); err == nil {
 			t.Errorf("accepted unsafe policy %s", bad)
@@ -52,7 +67,14 @@ func TestVaultPolicyParsing(t *testing.T) {
 }
 
 func TestBrokerVaultPolicy(t *testing.T) {
-	p, err := parseVaultPolicy([]byte(testPolicy))
+	t.Run("legacy", func(t *testing.T) { testBrokerVaultPolicy(t, testPolicy) })
+	t.Run("service pins", func(t *testing.T) {
+		testBrokerVaultPolicy(t, `{"services":{"Team":"source-t","Other":"source-o"},"automatic":{"Automation":"source-a"},"protected":["Team","Other"]}`)
+	})
+}
+
+func testBrokerVaultPolicy(t *testing.T, policy string) {
+	p, err := parseVaultPolicy([]byte(policy))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +131,12 @@ func TestBrokerVaultPolicy(t *testing.T) {
 	if _, err := os.Stat(s.path()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("automatic access wrote a lease")
 	}
+	for _, ref := range []string{"backup://Team/id:x/key", "op://Team/Shared/key"} {
+		before := calls
+		if b, err := run(credentialRequest{Op: "read", Ref: ref}); err == nil || len(b) != 0 || calls != before || prompts != 0 {
+			t.Fatal("unapproved agent reached protected field", ref)
+		}
+	}
 	grant.Items = []string{"backup://Team/Shared"}
 	if _, err := run(grant); err != nil || prompts != 1 {
 		t.Fatal("protected grant", err)
@@ -134,7 +162,7 @@ func TestBrokerVaultPolicy(t *testing.T) {
 }
 
 func TestAutomaticAuthorityInjection(t *testing.T) {
-	for _, key := range []string{"automatic", "Automatic", "allowed"} {
+	for _, key := range []string{"automatic", "Automatic", "allowed", "services"} {
 		request := `{"op":"read","ref":"op://Team/Shared/key","` + key + `":"source-a"}`
 		if _, err := parseCredentialRequest(strings.NewReader(request)); err == nil {
 			t.Fatal("client injected authority", key)

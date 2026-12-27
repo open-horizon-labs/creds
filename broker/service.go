@@ -18,7 +18,11 @@ import (
 var serviceRef = regexp.MustCompile(`^backup://[^/]+/id:[a-zA-Z0-9_-]+/.+$`)
 
 func serviceQuery(policy vaultPolicy, ref string) (readerQuery, error) {
-	id := policy.Automatic[readVault(ref)]
+	vault := readVault(ref)
+	id := policy.Automatic[vault]
+	if policy.Protected[vault] {
+		id = policy.Services[vault]
+	}
 	if id == "" || !serviceRef.MatchString(ref) {
 		return readerQuery{}, errVaultPolicy
 	}

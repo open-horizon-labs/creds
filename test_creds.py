@@ -290,6 +290,114 @@ sys.exit({status})
         self.assertEqual((child['FIRST'], child['SECOND'], child['THIRD']), ('one', 'two', 'three'))
         self.assertNotIn('OP_CONNECT_TOKEN', child)
 
+    def test_protected_aliases_use_one_catalog_and_exact_backup_fields(self):
+        (self.config / 'protected-broker-vault').write_text('Automation\n')
+        (self.config / 'fleet-ssh').write_text('reader@example.org\n')
+        os.environ.update(OP_CONNECT_HOST='https://connect.example.org', OP_CONNECT_TOKEN='synthetic')
+        item = 'backup://Automation/id:abc'
+        rows = [{'ref': 'backup://Other/id:abc', 'title': 'App', 'fields': ['password']},
+                {'ref': item, 'title': 'App', 'fields': ['password', '3 API / Token', '4 private key']}]
+        requests = self.serve(json.dumps(rows).encode(), b'one', b'two', b'three', b'four')
+        with patch.object(subprocess, 'run') as invoke:
+            self.cli('FIRST=op://Automation/App/password', 'SECOND=op://Automation/App/API/Token',
+                     'THIRD=op://Automation/App/private key', 'FOURTH=op://Automation/App/password')
+            invoke.assert_not_called()
+        self.assertEqual(requests.result(), [{'op': 'catalog'}] +
+                         [{'op': 'read', 'ref': item + '/' + field}
+                          for field in ('password', '3 API / Token', '4 private key', 'password')])
+        child = self.execute.call_args.args[2]
+        self.assertEqual([child[k] for k in ('FIRST', 'SECOND', 'THIRD', 'FOURTH')], ['one', 'two', 'three', 'four'])
+        self.assertNotIn('OP_CONNECT_TOKEN', child)
+
+    def test_protected_batch_rejects_ambiguous_or_unsupported_fields_before_any_read(self):
+        (self.config / 'protected-broker-vault').write_text('Automation')
+        row = {'ref': 'backup://Automation/id:a', 'title': 'App', 'fields': ['password', '3 API / Token']}
+        for path, rows in (
+            ('App/password', [row, row | {'ref': 'backup://Automation/id:b', 'fields': ['username']}]),
+            ('App/password', [row, row | {'title': 'Other'}]),
+            ('App/password', [row | {'fields': ['password', '2 password']}]),
+            ('App/API/Token', [row | {'fields': row['fields'] + ['7 API / Token']}]),
+            ('App/Token', [row | {'fields': row['fields'] + ['4 Other / Token']}]),
+            ('App/API/token', [row]), ('App/Other/Token', [row]), ('app/password', [row]),
+            ('App/notes', [row | {'fields': ['password', '4 notes']}]),
+            ('App/URL', [row | {'fields': ['password', '2 URL']}]),
+            ('App/1Password ID', [row | {'fields': ['password', '1Password ID']}]),
+        ):
+            with self.subTest(path=path), patch.object(creds, '_exchange', return_value=json.dumps(rows).encode()) as broker, \
+                    patch.object(creds, 'paths') as local, patch.object(subprocess, 'run') as invoke:
+                with self.assertRaises(creds.Problem):
+                    self.cli('LOCAL=Demo', 'GOOD=op://Automation/App/password', 'BAD=op://Automation/' + path)
+                self.assertTrue(all(call.args == ('catalog',) for call in broker.call_args_list))
+                local.assert_not_called()
+                invoke.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_protected_config_errors_never_use_another_route(self):
+        selector = self.config / 'protected-broker-vault'
+        with patch.object(creds, '_exchange') as broker, patch.object(subprocess, 'run') as invoke:
+            for other in ('connect-vault', 'broker-vault', None):
+                if other:
+                    (self.config / other).write_text('Automation')
+                for value in (b'', b'Automation\nOther', b'\xff', b'Other', b'Automation' if other else b' Bad'):
+                    selector.write_bytes(value)
+                    with self.subTest(other=other, value=value), self.assertRaises(creds.Problem):
+                        self.cli('KEY=op://Automation/App/password')
+                    if other or value != b'Other':
+                        with self.assertRaisesRegex(creds.Problem, '^preflight: CONFIG:'):
+                            self.control('preflight', 'backup://Automation/id:a')
+                if other:
+                    (self.config / other).unlink()
+            broker.assert_not_called()
+            invoke.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_protected_selector_allows_preflight_and_only_pinned_public_key_checks(self):
+        (self.config / 'protected-broker-vault').write_text('Automation')
+        ref = 'backup://Automation/id:abc'
+        pin = {'fingerprint': 'SHA256:' + 'A' * 43}
+        with patch.object(creds, '_exchange') as broker, self.assertRaisesRegex(creds.Problem, 'explicit pin'):
+            self.control('ssh-key', pin['fingerprint'])
+        broker.assert_not_called()
+        row = {'ref': ref, 'title': 'Host', 'fields': ['0 public key', '1 private key']}
+        catalog = self.frame(json.dumps([row]).encode())
+        with patch.object(socket, 'socket') as sock:
+            peer = sock.return_value.__enter__.return_value
+            peer.recv.side_effect = [catalog, b''] + [catalog, b'', b'-NEED', b''] * 2
+            self.assertEqual(self.control('preflight', ref), ref + '\tHost\t0 public key\t1 private key\n')
+            for key in ('item', 'protected_item'):
+                (self.config / 'ssh-keys.json').write_text(json.dumps({'deploy@worker': pin | {key: ref}}))
+                result = json.loads(self.control('ssh-key', 'deploy@worker'))
+                self.assertEqual(result['item'], ref)
+                self.assertFalse(result['verified'])
+                self.assertNotIn('reference', result)
+            self.assertEqual([json.loads(call.args[0]) for call in peer.sendall.call_args_list],
+                             [{'op': 'catalog'}] + [{'op': 'catalog'}, {'op': 'read', 'ref': ref + '/0 public key'}] * 2)
+
+    def test_observe_emits_only_the_broker_json_object(self):
+        name = 'a' + '1-' * 23 + 'b'
+        requests = self.serve(b'{"ok": true, "count": 4}', b'{"status":"\\u001b[31m"}')
+        self.assertEqual(self.control('observe', 'job-health'), '{"ok":true,"count":4}\n')
+        self.assertEqual(self.control('observe', name), '{"status":"\\u001b[31m"}\n')
+        self.assertEqual(requests.result(), [{'op': 'observe', 'ref': key} for key in ('job-health', name)])
+
+    def test_observe_rejects_arbitrary_targets_and_hides_denials_or_invalid_results(self):
+        with patch.object(creds, '_exchange') as broker:
+            for name in ('', 'A', '3test', 'x' * 49, 'a\n', 'a_b', 'https://example.org', 'a;id'):
+                with self.subTest(name=name), self.assertRaises(creds.Problem):
+                    self.control('observe', name)
+            broker.assert_not_called()
+        for response in (b'-DENY', b'-NEED', b'-private diagnostic', self.frame(b'private'),
+                         self.frame(b'["private"]'), self.frame(b'{"private":NaN}')):
+            with self.subTest(response=response), patch.object(socket, 'socket') as sock, \
+                    patch.object(sys, 'stdout', io.StringIO()) as out, patch.object(sys, 'argv', ['creds', 'observe', 'a']):
+                peer = sock.return_value.__enter__.return_value
+                peer.recv.side_effect = [response, b'']
+                with self.assertRaisesRegex(creds.Problem, 'Stop; do not retry') as caught:
+                    creds.main()
+                self.assertNotIn('private', str(caught.exception))
+                self.assertEqual(out.getvalue(), '')
+                peer.sendall.assert_called_once()
+
     def test_broker_selector_is_exclusive_even_if_connect_would_work(self):
         self.op()
         selector = self.config / 'broker-vault'

@@ -216,7 +216,7 @@ func parseCredentialRequest(r io.Reader) (credentialRequest, error) {
 		return req, errors.New("invalid credential request")
 	}
 	switch req.Op {
-	case "read", "grant", "catalog", "status", "revoke", "remind":
+	case "read", "grant", "catalog", "status", "revoke", "remind", "observe":
 		return req, nil
 	}
 	return req, errors.New("unsupported credential operation")
