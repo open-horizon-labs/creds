@@ -115,6 +115,12 @@ with `item` (canonical automatic `backup://Vault/id:ITEM_ID`) and `fingerprint`
 key on each lookup. A changed pin never falls back to another item. Looking
 up a fingerprint alone honors a unique pin; conflicting pins need an account.
 
+For a protected identity use `protected_item` **instead of** `item` with
+its exact catalog ID. The broker requires a session grant before releasing
+even the public field. Without a grant, the lookup names the item to review
+and stops. After approval, repeat the lookup to verify the fingerprint.
+Unpinned searches never scan protected keys.
+
 #### Standalone clients: use 1Password Connect
 
 Use this only for items that **do not require approval**. Give Connect a

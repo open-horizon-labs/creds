@@ -432,7 +432,7 @@ def _op_read(reference, host):
     return _credential(result.stdout)
 
 
-def _exchange(op, **fields):
+def _exchange(op, *, allow_missing_grant=False, **fields):
     message = json.dumps({'op': op, **fields}, ensure_ascii=False, separators=(',', ':')).encode()
     if len(message) > 16 * 1024:
         raise Problem('backup request exceeds 16 KiB')
@@ -465,6 +465,8 @@ def _exchange(op, **fields):
     if op == 'grant' and response == b'-SIZE':
         raise Problem('Not sent to Flux: the items and purpose cannot fit 256 UTF-8 bytes '
                       'even with a shortened purpose. Stop. Fewer items require a new review.')
+    if op == 'read' and response == b'-NEED' and allow_missing_grant:
+        return None
     if op == 'read' and response in (b'-FLDS', b'-NEED'):
         raise Problem(_read_guidance(fields['ref'], response == b'-NEED'))
     if op == 'grant' and response == b'-PREP':
@@ -543,13 +545,17 @@ def _ssh_lookup(config, target, vault):
         raise Problem('expected SSH pins indexed by user@host')
     candidates = set()
     for account, pin in pins.items():
+        if not isinstance(pin, dict):
+            raise Problem('invalid SSH pin; expected a client fingerprint and an item')
+        protected = 'protected_item' in pin
+        field = 'protected_item' if protected else 'item'
         if (not re.fullmatch(r'[A-Za-z0-9._-]+@[A-Za-z0-9._-]+', account)
-                or not isinstance(pin, dict) or set(pin) != {'fingerprint', 'item'}
-                or not fingerprint(pin['fingerprint']) or not _backup_ref(pin['item'], canonical=True)
-                or not pin['item'].startswith(f'backup://{vault}/')):
-            raise Problem('invalid SSH pin; require user@host, client fingerprint and automatic catalog item ID')
+                or set(pin) != {'fingerprint', field}
+                or not fingerprint(pin['fingerprint']) or not _backup_ref(pin[field], canonical=True)
+                or pin[field].startswith(f'backup://{vault}/') == protected):
+            raise Problem('invalid SSH pin; use item for automatic access or protected_item for a protected vault')
         if target in (account, pin['fingerprint']):
-            candidates.add((pin['fingerprint'], pin['item']))
+            candidates.add((pin['fingerprint'], pin[field]))
     if len(candidates) > 1:
         raise Problem('multiple pinned items for this fingerprint; use an exact user@host')
     if candidates:
@@ -560,15 +566,19 @@ def _ssh_lookup(config, target, vault):
 
 
 def _ssh_key(target):
-    """Find a single automatic item by its public key, never by a display title."""
+    """Only look outside the automatic vault for an explicit protected pin."""
     config = Path.home() / '.config/creds'
     vault = _vault_selector(config / 'broker-vault')
     if not vault:
         raise Problem('SSH fingerprint lookup requires a configured automatic broker vault')
     fingerprint, pinned = _ssh_lookup(config, target, vault)
+    automatic = f'backup://{vault}/'
+    protected = pinned is not None and not pinned.startswith(automatic)
     match = None
     for ref, _, fields in _catalog_rows():
-        if not ref.startswith(f'backup://{vault}/') or (pinned and ref != pinned):
+        if pinned and ref != pinned:
+            continue
+        if not pinned and not ref.startswith(automatic):
             continue
         public = [f for f in fields if re.fullmatch(r'[0-9]+ public key', f)]
         private = [f for f in fields if re.fullmatch(r'[0-9]+ private key', f)]
@@ -577,14 +587,20 @@ def _ssh_key(target):
         if len(public) != 1 or len(private) != 1:
             raise Problem('ambiguous SSH fields; cannot identify one key pair safely')
         # Do not trust stored fingerprint labels or echo public key comments.
-        key = _exchange('read', ref=ref + '/' + public[0]).strip()
+        key = _exchange('read', ref=ref + '/' + public[0], allow_missing_grant=protected)
+        if key is None:
+            # Only metadata, never a usable field reference until the pin is verified.
+            print(json.dumps({'access': 'protected', 'item': ref, 'verified': False,
+                              'next': 'Review this item with entitlement_request, then repeat the lookup.'}))
+            return
+        key = key.strip()
         if len(key.splitlines()) != 1 or not key.startswith((b'ssh-', b'ecdsa-', b'sk-')):
-            raise Problem('invalid OpenSSH public key in the automatic vault; cannot verify uniqueness')
+            raise Problem('invalid OpenSSH public key; cannot verify uniqueness')
         result = subprocess.run(['/usr/bin/ssh-keygen', '-E', 'sha256', '-lf', '-'],
                                 input=key + b'\n', capture_output=True)
         parts = result.stdout.split()
         if result.returncode or len(parts) < 2 or len(result.stdout.splitlines()) != 1:
-            raise Problem('cannot verify the automatic vault public key; do not guess by title')
+            raise Problem('cannot verify the public key; do not guess by title')
         if parts[1] != fingerprint.encode():
             continue
         if match is not None:
@@ -594,7 +610,7 @@ def _ssh_key(target):
         if pinned:
             raise Problem('pinned SSH item missing or fingerprint changed; verify the deployment record, do not substitute a different key')
         raise Problem('no matching automatic SSH key; verify the target account and client fingerprint before requesting access')
-    print(json.dumps({'fingerprint': fingerprint, 'access': 'automatic', 'reference': match}))
+    print(json.dumps({'fingerprint': fingerprint, 'access': 'protected' if protected else 'automatic', 'reference': match}))
 
 
 def _selected_rows(items):
@@ -758,7 +774,7 @@ def main():
             p.add_argument('--json-stdin', action='store_true')
     p = commands.add_parser('catalog', help='search item refs, titles and field names (optional backup broker)')
     p.add_argument('query', nargs='?', default='')
-    p = commands.add_parser('ssh-key', help='find the automatic key reference by public client fingerprint')
+    p = commands.add_parser('ssh-key', help='verify a pinned client key or find an automatic key by fingerprint')
     p.add_argument('target', help='pinned user@host or SHA256 fingerprint from a trusted client-key record')
     p = commands.add_parser('preflight', help='validate a proposed grant and show only its catalog rows')
     p.add_argument('items', nargs='*', metavar='ITEM', help='backup://Vault/id:ITEM_ID without a field')

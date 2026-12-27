@@ -334,7 +334,7 @@ sys.exit({status})
         rows = [{'ref': ref, 'title': 'Same title', 'fields': ['0 public key', '2 private key']} for ref in refs]
         catalog = json.dumps(rows).encode()
         requests = self.serve(catalog, first, other, catalog, first, first, catalog, other, other,
-                              catalog, first, catalog, other, catalog, first)
+                              catalog, first, catalog, other, catalog, first, catalog, first, catalog, other)
         self.assertEqual(json.loads(self.control('ssh-key', fingerprint)),
                          {'reference': refs[0] + '/2 private key', 'fingerprint': fingerprint, 'access': 'automatic'})
         with self.assertRaisesRegex(creds.Problem, 'multiple automatic'):
@@ -347,14 +347,38 @@ sys.exit({status})
         with self.assertRaisesRegex(creds.Problem, 'fingerprint changed'):
             self.control('ssh-key', 'deploy@worker')
         self.assertEqual(json.loads(self.control('ssh-key', fingerprint))['reference'], refs[2] + '/2 private key')
-        self.assertEqual(requests.result(), [{'op': 'catalog'},
-                                             {'op': 'read', 'ref': refs[0] + '/0 public key'},
-                                             {'op': 'read', 'ref': refs[2] + '/0 public key'}] * 3 +
-                         [{'op': 'catalog'}, {'op': 'read', 'ref': refs[2] + '/0 public key'}] * 3)
         pin['item'] = refs[1]
         (self.config / 'ssh-keys.json').write_text(json.dumps({'deploy@worker': pin}))
         with self.assertRaisesRegex(creds.Problem, 'invalid SSH pin'):
             self.control('ssh-key', 'deploy@worker')
+        pin['protected_item'] = pin.pop('item')
+        (self.config / 'ssh-keys.json').write_text(json.dumps({'deploy@worker': pin}))
+        self.assertEqual(json.loads(self.control('ssh-key', 'deploy@worker')),
+                         {'reference': refs[1] + '/2 private key', 'fingerprint': fingerprint, 'access': 'protected'})
+        with self.assertRaisesRegex(creds.Problem, 'fingerprint changed'):
+            self.control('ssh-key', fingerprint)
+        self.assertEqual(requests.result(), [{'op': 'catalog'},
+                                             {'op': 'read', 'ref': refs[0] + '/0 public key'},
+                                             {'op': 'read', 'ref': refs[2] + '/0 public key'}] * 3 +
+                         [{'op': 'catalog'}, {'op': 'read', 'ref': refs[2] + '/0 public key'}] * 3 +
+                         [{'op': 'catalog'}, {'op': 'read', 'ref': refs[1] + '/0 public key'}] * 2)
+
+    def test_protected_pin_reports_only_scope_until_approved(self):
+        (self.config / 'broker-vault').write_text('Automation')
+        ref = 'backup://Team/id:protected'
+        pin = {'protected_item': ref, 'fingerprint': 'SHA256:' + 'A' * 43}
+        (self.config / 'ssh-keys.json').write_text(json.dumps({'root@node': pin}))
+        rows = [{'ref': ref, 'title': 'Host', 'fields': ['0 public key', '2 private key']}]
+        with patch.object(socket, 'socket') as sock:
+            peer = sock.return_value.__enter__.return_value
+            peer.recv.side_effect = [self.frame(json.dumps(rows).encode()), b'', b'-NEED', b'']
+            result = json.loads(self.control('ssh-key', 'root@node'))
+            self.assertFalse(result['verified'])
+            self.assertEqual(result['item'], ref)
+            self.assertNotIn('reference', result)
+            self.assertNotIn('fingerprint', result)
+            self.assertEqual([json.loads(call.args[0]) for call in peer.sendall.call_args_list],
+                             [{'op': 'catalog'}, {'op': 'read', 'ref': ref + '/0 public key'}])
 
     def test_broker_denial_never_tries_connect(self):
         (self.config / 'broker-vault').write_text('Automation')
