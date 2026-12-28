@@ -87,6 +87,57 @@ Upgrade Linux relays as well as brokers before enabling these commands.
 
 For review, install `creds-review` at `/usr/local/libexec/creds-review` with a separate unprivileged `fleet-review` account. Set `/etc/fleet-observe/review.json` to `{"url":"http://127.0.0.1:8080/v1/chat/completions","model":"local-model"}`. Optional `token_file` must be under `/etc/fleet-observe/`. Files must be root-owned, readable only by root and the review group. Use a trusted network or authenticated tunnel. Only the fixed policy text is sent; the reviewer does not see the conversation, agent claims, results, or vault. This assesses an operator-defined objective, not inferred user intent. Check `journalctl -t creds-observe` before enabling delegation. No review can issue a vault grant.
 
+## Optional native Fleet database
+
+Only on an enrolled, tiered broker. Keep `Fleet` in `protected`, its original
+vault ID in `services`, and the existing exact field and service pins. Do not
+give workers the database password, deployment account or permission to run
+these administrator commands.
+
+1. Freeze edits and verify the latest export against the upstream revision.
+   Escrow a fresh, independent random password outside both databases and
+   provision it as `/etc/fleet-approvals/fleet-password` (same permissions as
+   `backup-password`). Use a private staging directory. The source path for
+   the offline tools must be a regular file, not a symlink.
+2. With the broker's Python environment and pykeepass 4.2.0, run
+   `python -I fleet_migrate.py import --source "$export" --source-password "$old" --fleet "$staging/Fleet.kdbx" --fleet-password "$new" --vault-id "$id"`.
+   Password arguments are **file paths**. Back up that encrypted file to
+   independent versioned storage, retrieve a separate copy and run the same
+   command with `verify` and `--fleet "$restored"`. Verify service and agent
+   references before switching. Do not import over an existing database.
+3. Install `Fleet.kdbx` in `/var/lib/fleet-approvals` (root, group
+   `fleet-approvals`, 0440). Install `/etc/fleet-approvals/native-fleet` with
+   identical ownership and permissions **last**. Its contents are the original
+   26-character lowercase vault ID and one newline. Provision replicas from
+   the same encrypted file, never by importing a second time. In this mode
+   no Fleet read uses the old export, even when the native store is broken.
+   Verify every reader before excluding Fleet from the Personal exporter.
+   Before edits, rollback requires the full original export and removal of
+   the marker; after edits restore the native store instead.
+
+Edit a private copy in KeePassXC or another KeePass client. Record the
+encrypted file's SHA-256 **before** opening it. Add entries directly under
+`Fleet`; their KeePass UUIDs identify new, protected entries. Retain the IDs,
+state, numbered field names and source attachments of imported entries. Edit
+the live fields, not the historical JSON. As the trusted administrator, send
+the encrypted file to the **one** writer and run
+`python -I fleet_publish.py "$original_sha256" < edited.kdbx` there. This
+checks automatic, service and transcript bindings and atomically replaces the
+database. On conflict, reopen the latest copy and reconcile; never substitute
+a newer digest for the original one. Readers see the new revision on their
+next request. Replicate only the committed encrypted file, one way, to
+versioned storage and read-only replicas. Do not sync credentials or staging
+directories. Never enable the marker on an ordinary standalone installation.
+
+On a systemd writer with a `vault-receiver` sync account, one optional setup
+is to create `/var/lib/fleet-publication`, `current` beneath it and the
+`current/.stfolder` marker as root, group `vault-receiver`, mode 0750.
+Share only `current` send-only. Enable and start `creds-fleet-publish.path`
+and `creds-fleet-publish.service` after activation. The path watches atomic
+replacements; the service also republishes at boot. Use the sync receiver's
+versioning and settling delay to keep independent recovery copies. Verify
+delivery and restore independently; a successful save only commits locally.
+
 ## Optional laptop approval
 
 `creds targets` lists `laptop` only when the broker can reach the enrolled, unlocked graphical session. The ordinary review still shows the purpose, requesting session, items, fields and duration. Choosing the laptop asks the seat owner to authenticate through the system's Polkit/PAM stack. **Check the request on the laptop before authenticating.** The system prompt summarizes the request, not every field. PAM decides which factors are available, including any phone integration already installed for system prompts. This option does not change PAM or sudo. A failed request never switches targets.

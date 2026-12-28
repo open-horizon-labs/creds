@@ -1,0 +1,20 @@
+[Unit]
+Description=Publish the encrypted Fleet database to the send-only folder
+ConditionPathExists=/etc/fleet-approvals/native-fleet
+
+[Service]
+Type=oneshot
+UMask=0027
+ExecStart=/usr/bin/install -m 0640 -g vault-receiver /var/lib/fleet-approvals/Fleet.kdbx /var/lib/fleet-publication/.pending
+ExecStart=/usr/bin/mv -fT /var/lib/fleet-publication/.pending /var/lib/fleet-publication/current/Fleet.kdbx
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/fleet-publication
+InaccessiblePaths=/etc/fleet-approvals
+
+[Install]
+WantedBy=multi-user.target

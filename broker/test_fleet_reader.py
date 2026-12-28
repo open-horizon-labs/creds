@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from pykeepass import create_database, PyKeePass
+from pykeepass.exceptions import CredentialsError
 
 import fleet_reader
 
@@ -77,8 +78,8 @@ class AutomaticTest(unittest.TestCase):
         with self.assertRaises(fleet_reader.FieldUnavailable):
             self.query('op://Automation/App/key')
         for read in (lambda: self.query(ref + '/private key', automatic='wrong'),
-                     lambda: fleet_reader._secret(self.db, ref + '/private key', ['backup://Automation/id:other'])):
-            with self.assertRaises(ValueError) as caught:
+                     lambda: fleet_reader._secret(ref + '/private key', ['backup://Automation/id:other'])):
+            with patch.object(fleet_reader, '_open_snapshot', return_value=self.db), self.assertRaises(ValueError) as caught:
                 read()
             self.assertNotIsInstance(caught.exception, fleet_reader.FieldUnavailable)
 
@@ -107,6 +108,173 @@ class AutomaticTest(unittest.TestCase):
             self.query('op://Automation/App/password', automatic='other')
         with self.assertRaises(ValueError):
             self.query('op://Automation/App/password', allowed=['backup://Automation/id:one'])
+
+
+class NativeFleetTest(unittest.TestCase):
+    source = 'v' * 26
+    item_id = 'i' * 26
+    pin = 'backup://Fleet/id:' + item_id
+    stale = 'backup://Fleet/id:stale'
+    other = 'backup://Other/id:' + item_id
+    password = ' native fixture\n'
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        cls.path = directory / 'Fleet.kdbx'
+        cls.snapshot = create_database(str(directory / 'snapshot.kdbx'), password='legacy fixture')
+        cls.native = create_database(str(cls.path), password=cls.password)
+        cls.group = cls.native.add_group(cls.native.root_group, 'Fleet')
+
+        def imported(db, group, title, password):
+            entry = db.add_entry(group, title, 'original user', password)
+            entry.set_custom_property('1Password ID', cls.item_id)
+            entry.set_custom_property('1Password State', 'active')
+            entry.set_custom_property('2 API / Token', 'old token', protect=True)
+            item = {'id': cls.item_id, 'vault': {'id': cls.source}, 'title': title, 'fields': [
+                {'id': 'user', 'purpose': 'USERNAME', 'value': 'original user'},
+                {'id': 'pass', 'purpose': 'PASSWORD', 'value': password},
+                {'id': 'token', 'label': 'Token', 'section': {'id': 's', 'label': 'API'},
+                 'value': 'old token'},
+            ]}
+            entry.add_attachment(db.add_binary(json.dumps(item).encode()), '1password-item.json')
+            return entry
+
+        for name in ('Fleet', 'Other'):
+            group = cls.snapshot.add_group(cls.snapshot.root_group, name)
+            imported(cls.snapshot, group, 'Original', 'snapshot ' + name)
+            if name == 'Fleet':
+                stale = cls.snapshot.add_entry(group, 'Old only', '', 'stale')
+                stale.set_custom_property('1Password ID', 'stale')
+                stale.set_custom_property('1Password State', 'active')
+        app = imported(cls.native, cls.group, 'Original', 'old password')
+        app.title = 'Renamed'
+        app.username = 'edited user'
+        app.password = 'edited password'
+        app.set_custom_property('2 API / Token', 'edited token', protect=True)
+        cls.new = cls.native.add_entry(cls.group, 'Local', 'local user', 'local password')
+        cls.new.set_custom_property('API key', 'local key', protect=True)
+        cls.local = 'backup://Fleet/id:' + cls.new.uuid.hex
+        cls.native.trash_entry(cls.native.add_entry(cls.group, 'Deleted', '', 'deleted password'))
+        cls.native.save()
+
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(directory)))
+        self.enterContext(patch.object(fleet_reader, '_FLEET', self.path))
+        self.enterContext(patch.object(fleet_reader, '_open_snapshot', return_value=self.snapshot))
+        self.marker = directory / 'native-fleet'
+        self.marker.write_bytes((self.source + '\n').encode())
+        self.credential = directory / 'fleet-password'
+        self.credential.write_bytes(self.password.encode())
+
+    def query(self, ref=None, **scope):
+        request = {'op': 'catalog'} if ref is None else {'op': 'read', 'ref': ref, **scope}
+        return fleet_reader._query(json.dumps(request).encode())
+
+    def test_real_file_overlay_and_absent_marker(self):
+        rows = json.loads(self.query())
+        self.assertCountEqual([row['ref'] for row in rows], [self.pin, self.local, self.other])
+        titles = {row['ref']: row['title'] for row in rows}
+        self.assertEqual(titles[self.pin], 'Renamed')
+        self.assertEqual(titles[self.other], 'Original')
+        self.assertEqual(self.query(self.local + '/API key', allowed=[self.local]), b'local key')
+        self.marker.unlink()
+        self.assertEqual(self.query(self.pin + '/password', allowed=[self.pin]), b'snapshot Fleet')
+        self.assertCountEqual([row['ref'] for row in json.loads(self.query())], [self.pin, self.stale, self.other])
+
+    def test_pinned_import_aliases_use_live_fields_and_title(self):
+        self.enterContext(patch.object(fleet_reader, '_open_fleet', return_value=self.native))
+        self.enterContext(patch.object(fleet_reader, '_open_snapshot', side_effect=AssertionError))
+        automatic = {'automatic': self.source}
+        for ref, value in [(self.pin + '/password', b'edited password'),
+                           (self.pin + '/2 API / Token', b'edited token'),
+                           ('op://Fleet/Renamed/s/token', b'edited token'),
+                           ('op://Fleet/' + self.item_id + '/pass', b'edited password'),
+                           ('op://Fleet/Renamed/username', b'edited user')]:
+            with self.subTest(ref=ref):
+                self.assertEqual(self.query(ref, **automatic), value)
+                with self.assertRaises(ValueError):
+                    self.query(ref, automatic='w' * 26)
+        self.assertEqual(self.query('backup://Fleet/Renamed/password', allowed=[self.pin]), b'edited password')
+        with self.assertRaises(ValueError):
+            self.query(self.stale + '/password', allowed=[self.stale])
+        for ref in ('op://Fleet/Original/password', 'backup://Fleet/Original/password'):
+            with self.assertRaises(ValueError):
+                self.query(ref, **automatic)
+        wrong = 'w' * 26
+        self.marker.write_bytes((wrong + '\n').encode())
+        for scope in ({'allowed': [self.pin]}, automatic, {'automatic': wrong}):
+            with self.assertRaises(ValueError):
+                self.query(self.pin + '/password', **scope)
+
+    def test_native_uuid_requires_exact_grant_and_cannot_shadow(self):
+        self.enterContext(patch.object(fleet_reader, '_open_fleet', return_value=self.native))
+        for ref in (self.local + '/password', 'backup://Fleet/Local/password'):
+            self.assertEqual(self.query(ref, allowed=[self.local]), b'local password')
+            for scope in ({'allowed': [self.pin]}, {'automatic': self.source}):
+                with self.assertRaises(ValueError):
+                    self.query(ref, **scope)
+        with self.assertRaises(ValueError):
+            self.query('op://Fleet/Local/password', automatic=self.source)
+        shadow = self.native.add_entry(self.group, 'id:' + self.new.uuid.hex, '', 'decoy')
+        self.addCleanup(self.native.delete_entry, shadow)
+        with self.assertRaises(ValueError):
+            self.query(self.local + '/password', allowed=[self.local])
+        shadow.title = 'Renamed'
+        with self.assertRaises(ValueError):
+            self.query('op://Fleet/Renamed/password', automatic=self.source)
+        shadow.set_custom_property('1Password ID', self.item_id)
+        shadow.set_custom_property('1Password State', 'active')
+        with self.assertRaises(ValueError):
+            self.query(self.pin + '/password', allowed=[self.pin])
+
+    def test_partial_import_cannot_become_a_uuid_item(self):
+        self.enterContext(patch.object(fleet_reader, '_open_fleet', return_value=self.native))
+        partial = self.native.add_entry(self.group, 'Partial', '', 'not local')
+        self.addCleanup(self.native.delete_entry, partial)
+        partial.set_custom_property('1Password State', 'active')
+        ref = 'backup://Fleet/id:' + partial.uuid.hex
+        self.assertNotIn(ref, [row['ref'] for row in json.loads(self.query())])
+        with self.assertRaises(ValueError):
+            self.query(ref + '/password', allowed=[ref])
+
+    def test_grafted_vault_rejected_and_other_reads_isolated(self):
+        self.enterContext(patch.object(fleet_reader, '_open_fleet', return_value=self.native))
+        graft = self.native.add_group(self.native.root_group, 'Other')
+        self.addCleanup(self.native.delete_group, graft)
+        for ref in (None, self.pin + '/password'):
+            with self.assertRaises(ValueError):
+                self.query(ref, allowed=[self.pin])
+        self.assertEqual(self.query(self.other + '/password', allowed=[self.other]), b'snapshot Other')
+
+    def test_broken_cutover_never_falls_back(self):
+        def denied():
+            for ref in (None, self.pin + '/password'):
+                with self.assertRaises((ValueError, OSError)):
+                    self.query(ref, allowed=[self.pin])
+            self.assertEqual(self.query(self.other + '/password', allowed=[self.other]), b'snapshot Other')
+
+        for raw in (b'', self.source.encode(), b'v' * 26 + b'\r\n', b'V' * 26 + b'\n', b'v' * 26 + b'\n\n'):
+            with self.subTest(raw=raw):
+                self.marker.write_bytes(raw)
+                denied()
+        self.marker.unlink()
+        self.marker.symlink_to(self.marker.with_name('missing'))
+        denied()
+        self.marker.unlink()
+        self.marker.write_bytes((self.source + '\n').encode())
+        with patch.object(fleet_reader, '_FLEET', self.marker.with_name('missing')):
+            denied()
+        self.credential.write_bytes(b'wrong fixture')
+        with self.assertRaises(CredentialsError):
+            self.query(self.pin + '/password', allowed=[self.pin])
+        self.credential.write_bytes(b'')
+        denied()
+        self.credential.unlink()
+        denied()
 
 
 class SnapshotTest(unittest.TestCase):
@@ -166,8 +334,11 @@ class SnapshotTest(unittest.TestCase):
         db.save()
         cls.db = PyKeePass(str(cls.snapshot), password=password)
 
+    def setUp(self):
+        self.enterContext(patch.object(fleet_reader, '_open_snapshot', return_value=self.db))
+
     def read(self, ref):
-        return fleet_reader._secret(self.db, ref, self.allowed)
+        return fleet_reader._secret(ref, self.allowed)
 
     def test_catalog_contains_only_usable_names(self):
         rows = fleet_reader._catalog(self.db)
@@ -188,7 +359,7 @@ class SnapshotTest(unittest.TestCase):
             for key in row['fields']:
                 ref = row['ref'] + '/' + key
                 with self.subTest(ref=ref):
-                    self.assertTrue(fleet_reader._secret(self.db, ref, [row['ref']]))
+                    self.assertTrue(fleet_reader._secret(ref, [row['ref']]))
 
     def test_scope_is_exact_vault_and_id_after_resolution(self):
         ref = 'backup://Démo/AC/DC/password'
@@ -196,15 +367,15 @@ class SnapshotTest(unittest.TestCase):
                         ['backup://Démo/id:application'], ['backup://Démo/id:b'],
                         'backup://Démo/id:app'):
             with self.subTest(allowed=allowed), self.assertRaises(ValueError):
-                fleet_reader._secret(self.db, ref, allowed)
+                fleet_reader._secret(ref, allowed)
         allowed = ['backup://Démo/id:b', 'backup://Démo/id:app']
-        self.assertEqual(fleet_reader._secret(self.db, ref, allowed), ' sęcret\n\n'.encode())
-        self.assertEqual(fleet_reader._secret(self.db, 'backup://Démo/id:b/password', allowed), b'second')
+        self.assertEqual(fleet_reader._secret(ref, allowed), ' sęcret\n\n'.encode())
+        self.assertEqual(fleet_reader._secret('backup://Démo/id:b/password', allowed), b'second')
         for path, item in [('Twin/password', 'b'), ('Twin/3 Key', 'a'),
                            ('One/2 Section /password', 'one'), ('id:clash/password', 'clash'),
                            ('id:part/section/password', 'part')]:
             with self.subTest(path=path), self.assertRaises(ValueError):
-                fleet_reader._secret(self.db, 'backup://Démo/' + path, ['backup://Démo/id:' + item])
+                fleet_reader._secret('backup://Démo/' + path, ['backup://Démo/id:' + item])
 
     def test_literal_fields_and_duplicate_disambiguation(self):
         self.assertEqual(self.read('backup://Démo/AC/DC/username'), b'User')

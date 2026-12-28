@@ -8,6 +8,7 @@ import sys
 
 
 SNAPSHOT = Path('/var/lib/fleet-approvals/vault.kdbx')
+_FLEET = Path('/var/lib/fleet-approvals/Fleet.kdbx')
 _ITEM_ID = re.compile(r'[A-Za-z0-9_-]+')
 # Private stdin also carries up to 256 leases, each up to 200 UTF-8 bytes
 # before Go's JSON escaping. The broker bounds the public request separately.
@@ -32,13 +33,16 @@ def _reference(ref, prefix='backup://'):
     return vault, path
 
 
-def _vaults(db):
-    # Reject a snapshot containing its own unlock password before filtering
+def _check_unlock(db):
+    # Reject a database containing its own unlock password before filtering
     # by vault, state or grant. Include custom fields, history and trash.
     password = db.password
     if not password or any(field.text == password for field in db.tree.iterfind('.//Entry/String/Value')):
         raise ValueError
 
+
+def _vaults(db):
+    _check_unlock(db)
     # Only direct children of the root are vaults.
     groups = {}
     recycle = db.recyclebin_group
@@ -49,12 +53,12 @@ def _vaults(db):
     return {name: group for name, group in groups.items() if group is not None}
 
 
-def _values(entry):
+def _values(entry, native):
     # Never use notes, URLs, exporter metadata or a value as a field name.
     custom = entry.custom_properties
-    if 'username' not in custom:
+    if native or 'username' not in custom:
         yield 'username', entry.username
-    if 'password' not in custom:
+    if native or 'password' not in custom:
         yield 'password', entry.password
     for key, value in custom.items():
         if not _name(key):
@@ -117,21 +121,45 @@ class FieldUnavailable(ValueError):
     """The item was authorized but no single eligible field matched."""
 
 
+def _unimported(entry):
+    # A partial export must not reappear under the KeePass UUID.
+    return (not any(key.strip().casefold().startswith('1password ') for key in entry.custom_properties)
+            and not any(a.filename == '1password-item.json' for a in entry.attachments))
+
+
 class _Vault:
-    def __init__(self, group):
+    def __init__(self, group, native_source=None):
         self.prefix = f'backup://{group.name}/'
+        self.native_source = native_source
         self.titles = {}
         self.items = {}
         for entry in group.entries:
-            if entry.expired or entry.get_custom_property('1Password State') not in ('active', 'ACTIVE'):
+            if entry.expired:
+                continue
+            item_id = entry.get_custom_property('1Password ID')
+            if native_source is not None and not item_id and _unimported(entry):
+                item_id = entry.uuid.hex
+            elif entry.get_custom_property('1Password State') not in ('active', 'ACTIVE'):
                 continue
             # Count collisions before filtering display names or applying grants.
             title = entry.title
             if title:
-                self.titles.setdefault(title, []).append(entry)
-            item_id = entry.get_custom_property('1Password ID')
+                self.titles.setdefault(title, []).append((entry, item_id))
             if item_id and _ITEM_ID.fullmatch(item_id):
                 self.items[item_id] = None if item_id in self.items else entry
+
+    def _check_source(self, entry, automatic=None):
+        if self.native_source is not None:
+            if automatic is not None and automatic != self.native_source:
+                raise ValueError
+            if not entry.get_custom_property('1Password ID'):
+                # KeePass-created items are grant-only, even on a title match.
+                if automatic is not None:
+                    raise ValueError
+                return
+            return _source(entry, self.native_source)
+        if automatic is not None:
+            return _source(entry, automatic)
 
     def _item(self, item_id):
         entry = self.items.get(item_id)
@@ -144,7 +172,7 @@ class _Vault:
         return entry
 
     def _fields(self, entry, selector, wanted=None):
-        for key, value in _values(entry):
+        for key, value in _values(entry, self.native_source is not None):
             if wanted is not None and key != wanted:
                 continue
             if not value or '\0' in value or not key.rpartition('/')[2].strip():
@@ -174,6 +202,7 @@ class _Vault:
             entry = self._item(item_id)
             if entry is None:
                 continue
+            self._check_source(entry)
             selector = 'id:' + item_id
             fields = [key for key, _ in self._fields(entry, selector)]
             if fields:
@@ -189,9 +218,9 @@ class _Vault:
             if not entries:
                 continue
             key = path[i + 1:]
-            if key in ('username', 'password') or any(key in e.custom_properties for e in entries):
-                entry, = entries
-                yield entry, key
+            if key in ('username', 'password') or any(key in e.custom_properties for e, _ in entries):
+                (_, item_id), = entries
+                yield item_id, key
 
     def op_secret(self, path, automatic):
         parts = path.split('/')
@@ -202,15 +231,13 @@ class _Vault:
                 'notes', 'notesplain', 'url', '1password-item.json'):
             raise ValueError
         if re.fullmatch('[a-z0-9]{26}', title):
-            entry = self.items.get(title)
+            item_id = title
         else:
-            entry, = self.titles.get(title, ())
+            (_, item_id), = self.titles.get(title, ())
+        entry = self._item(item_id) if item_id else None
         if entry is None:
             raise ValueError
-        item_id = entry.get_custom_property('1Password ID')
-        if not item_id or self._item(item_id) != entry:
-            raise ValueError
-        item = _source(entry, automatic)
+        item = self._check_source(entry, automatic)
         section = parts[1] if len(parts) == 3 else None
         keys = _exported_keys(item, section, wanted)
         key = next(keys, None)
@@ -223,45 +250,102 @@ class _Vault:
             selector, _, key = path.partition('/')
             item_id = selector[3:]
         else:
-            (entry, key), = self._matches(path)
-            item_id = entry.get_custom_property('1Password ID')
+            (item_id, key), = self._matches(path)
             if not item_id:
                 raise ValueError
             selector = 'id:' + item_id
         entry = self._item(item_id)
         if entry is None:
             raise ValueError
-        if automatic is not None:
-            _source(entry, automatic)
-        elif self.prefix + selector not in allowed:
+        if automatic is None and self.prefix + selector not in allowed:
             raise ValueError
+        self._check_source(entry, automatic)
         return self._read_field(entry, selector, key)
 
 
-def _catalog(db):
-    return [row for group in _vaults(db).values() for row in _Vault(group).catalog()]
+def _catalog(db, native_source=None):
+    groups = _vaults(db)
+    if native_source is not None:
+        groups.pop('Fleet', None)
+    rows = [row for group in groups.values() for row in _Vault(group).catalog()]
+    if native_source is not None:
+        rows.extend(_native_vault(_open_fleet(), native_source).catalog())
+    return rows
 
 
-def _secret(db, ref, allowed):
-    vault, path = _reference(ref)
-    group = _vaults(db).get(vault)
-    if group is None or not isinstance(allowed, list):
+def _reader(vault):
+    # Decide before opening either database. Other vaults never need Fleet.
+    if vault == 'Fleet':
+        source = _native_source()
+        if source is not None:
+            return _native_vault(_open_fleet(), source)
+    group = _vaults(_open_snapshot()).get(vault)
+    if group is None:
         raise ValueError
-    return _Vault(group).secret(path, allowed)
+    return _Vault(group)
 
 
-def _automatic(db, ref, automatic):
+def _secret(ref, allowed):
+    vault, path = _reference(ref)
+    if not isinstance(allowed, list):
+        raise ValueError
+    return _reader(vault).secret(path, allowed)
+
+
+def _automatic(ref, automatic):
     if not _name(automatic) or not _ITEM_ID.fullmatch(automatic):
         raise ValueError
     op = isinstance(ref, str) and ref.startswith('op://')
     vault, path = _reference(ref, 'op://' if op else 'backup://')
-    group = _vaults(db).get(vault)
-    if group is None:
-        raise ValueError
-    reader = _Vault(group)
+    reader = _reader(vault)
     if op:
         return reader.op_secret(path, automatic)
     return reader.secret(path, None, automatic)
+
+
+def _regular(path):
+    # A dangling link isn't absence; don't block on a FIFO in place of a file.
+    stream = open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK))
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise ValueError
+    return stream
+
+
+def _native_source():
+    marker = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'native-fleet'
+    try:
+        stream = _regular(marker)
+    except FileNotFoundError:
+        return None
+    with stream:
+        raw = stream.read(28)
+    if not re.fullmatch(rb'[a-z0-9]{26}\n', raw):
+        raise ValueError
+    return raw[:-1].decode('ascii')
+
+
+def _open_fleet():
+    from pykeepass import PyKeePass
+
+    with _regular(Path(os.environ['CREDENTIALS_DIRECTORY']) / 'fleet-password') as credential:
+        password = credential.read().decode()
+    if not password:
+        raise ValueError
+    with _regular(_FLEET) as stream:
+        return PyKeePass(stream, password=password)
+
+
+def _native_vault(db, source_id):
+    if not isinstance(source_id, str) or not re.fullmatch('[a-z0-9]{26}', source_id):
+        raise ValueError
+    _check_unlock(db)
+    root = db.root_group
+    recycle = db.recyclebin_group
+    group, = (g for g in root.subgroups if g != recycle)
+    if group.name != 'Fleet' or root.entries or any(g != recycle for g in group.subgroups):
+        raise ValueError
+    return _Vault(group, source_id)
 
 
 def _open_snapshot():
@@ -287,11 +371,12 @@ def _query(raw):
         raise ValueError
     request = json.loads(raw.decode('utf-8'), object_pairs_hook=_object)
     if request == {'op': 'catalog'}:
-        return json.dumps(_catalog(_open_snapshot()), ensure_ascii=False, separators=(',', ':')).encode()
+        rows = _catalog(_open_snapshot(), _native_source())
+        return json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode()
     if not isinstance(request, dict) or request.get('op') != 'read':
         raise ValueError
     if request.keys() == {'op', 'ref', 'automatic'}:
-        return _automatic(_open_snapshot(), request['ref'], request['automatic'])
+        return _automatic(request['ref'], request['automatic'])
     if request.keys() != {'op', 'ref', 'allowed'}:
         raise ValueError
     allowed = request['allowed']
@@ -303,7 +388,7 @@ def _query(raw):
         vault, _, selector = item.removeprefix('backup://').partition('/')
         if not vault.strip() or not selector.startswith('id:') or not _ITEM_ID.fullmatch(selector[3:]):
             raise ValueError
-    return _secret(_open_snapshot(), request['ref'], allowed)
+    return _secret(request['ref'], allowed)
 
 
 def main():

@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch committed native Fleet revisions
+
+[Path]
+PathChanged=/var/lib/fleet-approvals/Fleet.kdbx
+
+[Install]
+WantedBy=multi-user.target
