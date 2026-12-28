@@ -12,7 +12,8 @@ relay:
 
 install-broker: broker install-units
 	install -Dm755 creds-broker $(DESTDIR)$(BINDIR)/creds-broker
-	install -Dm644 fleet_reader.py $(DESTDIR)/opt/fleet-approvals/fleet_reader.py
+	install -Dm644 -t $(DESTDIR)/opt/fleet-approvals fleet_reader.py fleet_migrate.py fleet_publish.py
+	install -Dm644 -t $(DESTDIR)$(UNITDIR) ../packaging/systemd/creds-fleet-publish.path ../packaging/systemd/creds-fleet-publish.service
 
 install-laptop: broker
 	install -Dm755 creds-broker $(DESTDIR)$(BINDIR)/creds-broker
