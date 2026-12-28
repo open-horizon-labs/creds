@@ -253,9 +253,9 @@ if preflight is missing, fails or returns unexpected rows. After successful
 preflight, run `~/.local/bin/creds targets` and use built-in omp `ask` once.
 Show the session, purpose, exact item references, titles and all field names,
 never values. Let the owner choose items, set any duration from 1 to 240
-minutes, and choose where to approve, with **Cancel (default)**. If target
-discovery is unavailable, offer only phone or cancel. Stop if review is
-unavailable or the selection is unclear or empty. Submit only the reviewed
+minutes, and choose where to approve. Preselect **Send to iPhone**.
+Use the question's built-in dismissal instead of a cancellation option.
+Stop if review is cancelled, unavailable or the selection is unclear or empty. Submit only the reviewed
 selection in that same session. For phone approval:
 
 ```sh
