@@ -66,6 +66,104 @@ func TestVaultPolicyParsing(t *testing.T) {
 	}
 }
 
+func TestAutomaticFieldPolicy(t *testing.T) {
+	const prefix = `{"automatic":{"Auto":"source-a"},"protected":["Team","Admin"],"services":{"Team":"source-t"},"automaticFields":`
+	for _, bad := range []string{
+		`null`, `[]`, `{}`, `[""]`, `[null]`, `[1]`,
+		`["backup://Team/id:x/key"],"automaticFields":["backup://Team/id:x/token"]`,
+		`["backup://Team/id:x/key","backup://Team/id:x/\u006bey"]`,
+		`["backup://Admin/id:x/key"]`, `["backup://Unknown/id:x/key"]`,
+		`["backup://Auto/id:x/key"]`, `["backup://team/id:x/key"]`,
+		`["op://Team/id:x/key"]`, `["backup://Team/Title/key"]`,
+		`["backup://Team/id:/key"]`, `["backup://Team/id:x y/key"]`,
+		`["backup://Team/id:*/key"]`, `["backup://Team/id:x/*"]`,
+		`["backup://Team/id:x/key?"]`, `["backup://Team/id:x/[ab]"]`,
+		`["backup://Team/id:x"]`, `["backup://Team/id:x/"]`,
+		`["backup://Team/id:x/   "]`, `["backup://Team/id:x//key"]`,
+		`["backup://Team/id:x/\ud800"]`, `["backup://Team/id:x/key\n"]`,
+		`["backup://Team/id:x/` + strings.Repeat("é", 100) + `"]`,
+	} {
+		if _, err := parseVaultPolicy([]byte(prefix + bad + `}`)); err != errVaultPolicy {
+			t.Errorf("unsafe automatic field policy: %s", bad)
+		}
+	}
+}
+
+func TestAutomaticFieldSession(t *testing.T) {
+	const ref = "backup://Team/id:abc/3 API / Token"
+	p, err := parseVaultPolicy([]byte(`{"automaticFields":["` + ref + `","backup://Team/id:def/password"],"services":{"Team":"source-t"},"protected":["Team","Admin"],"automatic":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alive := true
+	var last readerQuery
+	calls := 0
+	s := grantSession{
+		dir: t.TempDir(), owner: agentIdentity{Session: "session"}, policy: p,
+		alive: func() bool { return alive }, now: func() (int64, error) { return 100, nil },
+		read: func(_ context.Context, q readerQuery) ([]byte, error) {
+			calls++
+			last = q
+			if q.Op == "catalog" {
+				return []byte(testCatalog), nil
+			}
+			return []byte("value"), nil
+		},
+	}
+	read := func(field string) ([]byte, error) {
+		return s.handle(t.Context(), credentialRequest{Op: "read", Ref: field})
+	}
+	for _, field := range []string{ref, "backup://Team/id:def/password"} {
+		if b, err := read(field); err != nil || string(b) != "value" || last.Op != "read" || last.Ref != field || last.Automatic != "source-t" || last.Allowed != nil {
+			t.Fatal("field read not pinned", last, err)
+		}
+	}
+	if _, err := os.Stat(s.path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("field read wrote a lease")
+	}
+	const sibling = "backup://Team/id:abc/password"
+	for _, field := range []string{sibling, "backup://Team/id:abc/3 API / token", "backup://Team/First/3 API / Token", "backup://Team/id:def/3 API / Token", "backup://Admin/id:abc/3 API / Token"} {
+		if b, err := read(field); err != errNeed || len(b) != 0 || calls != 2 {
+			t.Fatal("unapproved field did not require grant", field, err)
+		}
+	}
+	denied := func(field string) {
+		t.Helper()
+		if b, err := read(field); err == nil || err == errNeed || len(b) != 0 || calls != 2 {
+			t.Fatal("expected direct refusal", field, err)
+		}
+	}
+	denied("op://Team/First/API/Token")
+	alive = false
+	denied(ref)
+	alive = true
+	s.owner.Session = ""
+	denied(ref)
+	s.owner.Session = "session"
+
+	grant := requestGrant()
+	grant.Items = []string{"backup://Team/id:abc"}
+	s.consent = func(context.Context, grantScope) error { return nil }
+	if _, err := s.handle(t.Context(), grant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := read(sibling); err != nil || last.Automatic != "" || len(last.Allowed) != 1 || last.Allowed[0] != grant.Items[0] {
+		t.Fatal("item grant did not authorize sibling", last, err)
+	}
+	// A failed source check must not fall back to the active item grant.
+	before := calls
+	s.read = func(_ context.Context, q readerQuery) ([]byte, error) {
+		calls++
+		if q.Automatic == "source-t" {
+			return nil, errors.New("source mismatch")
+		}
+		return []byte("value"), nil
+	}
+	if b, err := read(ref); err == nil || err == errNeed || len(b) != 0 || calls != before+1 {
+		t.Fatal("source refusal did not stop read", err)
+	}
+}
+
 func TestBrokerVaultPolicy(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) { testBrokerVaultPolicy(t, testPolicy) })
 	t.Run("service pins", func(t *testing.T) {
@@ -162,7 +260,7 @@ func testBrokerVaultPolicy(t *testing.T, policy string) {
 }
 
 func TestAutomaticAuthorityInjection(t *testing.T) {
-	for _, key := range []string{"automatic", "Automatic", "allowed", "services"} {
+	for _, key := range []string{"automatic", "Automatic", "allowed", "services", "automaticFields"} {
 		request := `{"op":"read","ref":"op://Team/Shared/key","` + key + `":"source-a"}`
 		if _, err := parseCredentialRequest(strings.NewReader(request)); err == nil {
 			t.Fatal("client injected authority", key)

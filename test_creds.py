@@ -380,6 +380,25 @@ sys.exit({status})
         self.assertEqual(self.control('observe', name), '{"status":"\\u001b[31m"}\n')
         self.assertEqual(requests.result(), [{'op': 'observe', 'ref': key} for key in ('job-health', name)])
 
+    def test_transcript_scope_and_paging(self):
+        requests = self.serve(b'{"results":"17: meeting"}', b'{"text":"page","next":12}')
+        self.assertEqual(json.loads(self.control('transcript', 'search', 'meeting')), {'results': '17: meeting'})
+        self.assertEqual(json.loads(self.control('transcript', 'read', '17', '--offset', '5')),
+                         {'text': 'page', 'next': 12})
+        self.assertEqual(requests.result(), [
+            {'op': 'observe', 'ref': 'speakr-search', 'reason': 'meeting'},
+            {'op': 'observe', 'ref': 'speakr-read', 'reason': '17:5'}])
+        with patch.object(creds, '_exchange') as broker:
+            for argv in [('search', 'a'), ('read', '1/notes'), ('read', '2', '--offset', '-1')]:
+                with self.assertRaises(creds.Problem):
+                    self.control('transcript', *argv)
+            broker.assert_not_called()
+
+    def test_catalog_automatic_excludes_other_fields(self):
+        row = {'ref': 'backup://Team/id:abc', 'title': 'Mixed', 'fields': ['token', 'password'], 'automatic': ['token']}
+        self.serve(json.dumps([row, dict(row, ref='backup://Team/id:def', automatic=[])]).encode())
+        self.assertEqual(self.control('catalog', '--automatic'), 'backup://Team/id:abc\tMixed\ttoken\n')
+
     def test_observe_rejects_arbitrary_targets_and_hides_denials_or_invalid_results(self):
         with patch.object(creds, '_exchange') as broker:
             for name in ('', 'A', '3test', 'x' * 49, 'a\n', 'a_b', 'https://example.org', 'a;id'):

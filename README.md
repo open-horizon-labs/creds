@@ -170,6 +170,17 @@ restricts what the CLI requests, not what another program can do with the
 token. Keep backup unlock secrets and administrator credentials out of
 this vault.
 
+`creds catalog --automatic 'service'` lists only the fields a configured
+broker permits without a grant. Use their exact references with `creds run`
+in the requesting session. An empty response grants nothing. This flag
+does not change the standalone KeePass workflow.
+
+On an enrolled transcript service, `creds transcript search 'topic'` returns
+matching excerpts and recording IDs. Use `creds transcript read ID` for one
+page and `--offset N` with the previous result's `next`. The reviewer sees
+the fixed search or read operation, not your query, token or transcript.
+The broker authorizes the operation separately from access to any field.
+
 ### Named observations
 
 When the broker operator provides a fixed check, use `creds observe NAME`

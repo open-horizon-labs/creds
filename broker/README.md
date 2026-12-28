@@ -49,6 +49,14 @@ Existing `automatic` vaults continue to support both sessions and services. To a
 {"automatic":{},"protected":["Automation","Personal"],"services":{"Automation":"upstreamVaultId"}}
 ```
 
+To let **every verified agent session** read specific fields without approval, keep the vault in `protected`, pin it in `services` and add `automaticFields`:
+
+```json
+{"automatic":{},"protected":["Automation","Personal"],"services":{"Automation":"upstreamVaultId"},"automaticFields":["backup://Automation/id:ITEM_ID/3 API / Token"]}
+```
+
+Copy each `backup://` item ID and full field name from the catalog, preserving case, spaces, numbering and section separators. Use unique references of at most 200 UTF-8 bytes, with no wildcards (`*`, `?`, `[` or `]`) or empty path components. Omit `automaticFields` rather than supplying an empty array to remove these exceptions. A pin alone does not authorize a session. The reader checks the source on each automatic read; a failed check does not fall back to a grant. Other fields, even on the same item, still require an item grant. Revoking grants does not remove policy access.
+
 Use `protected-broker-vault` in place of `broker-vault` on clients that need protected `op://` aliases. Upgrade brokers before switching policies. A malformed policy fails closed. This configuration does not affect standalone KeePass installations.
 
 Install `creds-service` at `/usr/local/bin/creds-service` on the consumer. In root-controlled `/etc/creds-service` put `host`, a `known_hosts` pin for the alias `creds-service` and the client key `build` readable only by its service account. Run `creds-service build --env API_TOKEN -- PROGRAM` or capture `creds-service build` directly into a trusted process. Anyone with access to that key can get its field without approval. Use separate Unix accounts for independent trust boundaries; revoke by removing the authorized key.
@@ -60,6 +68,22 @@ Install `creds-service` at `/usr/local/bin/creds-service` on the consumer. In ro
 - `any`: any verified session can run the observation. No model call.
 - `shadow`: same permission as `any`; record the independent verdict without enforcing it. Use **only** on already-safe observations.
 - `delegated`: only `allow` permits the exact observation. Cache for five minutes from the original decision window, bound to the rule and session; `creds revoke` clears it. Unknown, timeout or denial is not a request for a credential.
+
+**Optional transcript reads.** `speakr-search` and `speakr-read` are reserved for
+`creds transcript`. Leave both policies absent to disable them. Install a
+reviewed, read-only adapter as `/usr/local/libexec/speakr-read`, running under
+a separate unprivileged `fleet-transcript` account. Each policy must use
+`delegated` and add a fourth line: the canonical reference to the API token
+in a protected vault pinned in `services`. Do not add that token to
+`automaticFields`. Use a dedicated read token, not a password or session secret.
+
+The reviewer authorizes the **operation** for this session, not individual
+recordings or search terms. It sees the fixed effect and objective only.
+A search may return private excerpts; a read may page through a transcript.
+Enable this only where the owner allows that access to all recordings visible
+to the service. The token and validated request are delivered to the adapter
+over stdin, not to the caller. Never log adapter input or transcript contents.
+Upgrade Linux relays as well as brokers before enabling these commands.
 
 For review, install `creds-review` at `/usr/local/libexec/creds-review` with a separate unprivileged `fleet-review` account. Set `/etc/fleet-observe/review.json` to `{"url":"http://127.0.0.1:8080/v1/chat/completions","model":"local-model"}`. Optional `token_file` must be under `/etc/fleet-observe/`. Files must be root-owned, readable only by root and the review group. Use a trusted network or authenticated tunnel. Only the fixed policy text is sent; the reviewer does not see the conversation, agent claims, results, or vault. This assesses an operator-defined objective, not inferred user intent. Check `journalctl -t creds-observe` before enabling delegation. No review can issue a vault grant.
 

@@ -17,14 +17,16 @@ import (
 // Only an absent policy (the zero value) retains approval-only access to
 // every vault. An explicit empty policy denies everything.
 type vaultPolicy struct {
-	Automatic map[string]string
-	Protected map[string]bool
-	Services  map[string]string // Protected vault pins for forced service commands only.
+	Automatic       map[string]string
+	Protected       map[string]bool
+	Services        map[string]string // Protected vault pins, not access rules.
+	AutomaticFields map[string]bool   // Exact canonical references for verified sessions.
 }
 
 var errVaultPolicy = errors.New("invalid credential vault policy")
 var errAutomatic = errors.New("read automatic items directly; request grants only for protected items")
 var sourceID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,200}$`)
+var canonicalFieldRef = regexp.MustCompile(`^backup://[^/]+/id:[a-zA-Z0-9_-]+/.+$`)
 
 func loadVaultPolicy() (vaultPolicy, error) {
 	return readVaultPolicy("/etc/fleet-approvals")
@@ -78,6 +80,7 @@ func parseVaultPolicy(b []byte) (vaultPolicy, error) {
 		return err == nil && t == json.Delim(want)
 	}
 	var p vaultPolicy
+	var fields []string
 	if !utf8.Valid(b) || !take('{') {
 		return vaultPolicy{}, errVaultPolicy
 	}
@@ -110,6 +113,10 @@ func parseVaultPolicy(b []byte) (vaultPolicy, error) {
 			} else {
 				p.Services = pins
 			}
+		case "automaticFields":
+			if fields != nil || d.Decode(&fields) != nil || len(fields) == 0 {
+				return vaultPolicy{}, errVaultPolicy
+			}
 		case "protected":
 			var names []string
 			if p.Protected != nil || d.Decode(&names) != nil || names == nil {
@@ -137,6 +144,21 @@ func parseVaultPolicy(b []byte) (vaultPolicy, error) {
 	for name := range p.Services {
 		if !p.Protected[name] {
 			return vaultPolicy{}, errVaultPolicy
+		}
+	}
+	if fields != nil {
+		p.AutomaticFields = make(map[string]bool, len(fields))
+		for _, ref := range fields {
+			if p.Services[readVault(ref)] == "" || !canonicalFieldRef.MatchString(ref) || strings.ContainsAny(ref, "*?[]") || p.AutomaticFields[ref] {
+				return vaultPolicy{}, errVaultPolicy
+			}
+			// A catalog field may include literal section separators.
+			for part := range strings.SplitSeq(strings.TrimPrefix(ref, "backup://"), "/") {
+				if strings.TrimSpace(part) == "" {
+					return vaultPolicy{}, errVaultPolicy
+				}
+			}
+			p.AutomaticFields[ref] = true
 		}
 	}
 	return p, nil
@@ -200,6 +222,16 @@ func (p vaultPolicy) catalog(data []byte) ([]byte, error) {
 	for _, item := range items {
 		vault := backupVault(item.Ref)
 		if p.Protected[vault] || p.Automatic[vault] != "" {
+			item.Automatic = nil // Only the broker can advertise a policy.
+			if p.Automatic[vault] != "" {
+				item.Automatic = item.Fields
+			} else if len(p.AutomaticFields) != 0 && p.Services[vault] != "" {
+				for _, field := range item.Fields {
+					if p.AutomaticFields[item.Ref+"/"+field] {
+						item.Automatic = append(item.Automatic, field)
+					}
+				}
+			}
 			visible = append(visible, item)
 		}
 	}

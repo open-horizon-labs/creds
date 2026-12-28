@@ -85,9 +85,10 @@ func bootSeconds() (int64, error) {
 }
 
 type catalogItem struct {
-	Ref    string   `json:"ref"`
-	Title  string   `json:"title"`
-	Fields []string `json:"fields"`
+	Ref       string   `json:"ref"`
+	Title     string   `json:"title"`
+	Fields    []string `json:"fields"`
+	Automatic []string `json:"automatic,omitempty"`
 }
 
 type grantScope struct {
@@ -300,7 +301,11 @@ func (s grantSession) handle(ctx context.Context, r credentialRequest) ([]byte, 
 	switch r.Op {
 	case "read":
 		vault = readVault(r.Ref)
-		if id := s.policy.Automatic[vault]; id != "" {
+		id := s.policy.Automatic[vault]
+		if s.policy.AutomaticFields[r.Ref] {
+			id = s.policy.Services[vault]
+		}
+		if id != "" {
 			return s.readSecret(ctx, readerQuery{Op: "read", Ref: r.Ref, Automatic: id}, nil)
 		}
 		if !s.policy.protected(vault) || !strings.HasPrefix(r.Ref, "backup://") {

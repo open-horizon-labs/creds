@@ -50,7 +50,7 @@ func TestObservationAuthority(t *testing.T) {
 		t.Fatal("observation authorized a secret")
 		return nil, nil
 	}}
-	p := observation{"repo-status", "count open issues", "track issue backlog", "shadow"}
+	p := observation{Action: "repo-status", Description: "count open issues", Intent: "track issue backlog", mode: "shadow"}
 	calls := 0
 	verdict := "deny"
 	review := func(context.Context, observation) string { calls++; return verdict }
