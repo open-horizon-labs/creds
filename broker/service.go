@@ -6,7 +6,6 @@ import (
 	"context"
 	"io"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
@@ -15,15 +14,13 @@ import (
 
 // A service key is not a worker key. The forced command supplies the only
 // identity; the caller supplies no reference, agent metadata or operation.
-var serviceRef = regexp.MustCompile(`^backup://[^/]+/id:[a-zA-Z0-9_-]+/.+$`)
-
 func serviceQuery(policy vaultPolicy, ref string) (readerQuery, error) {
 	vault := readVault(ref)
 	id := policy.Automatic[vault]
 	if policy.Protected[vault] {
 		id = policy.Services[vault]
 	}
-	if id == "" || !serviceRef.MatchString(ref) {
+	if id == "" || !canonicalFieldRef.MatchString(ref) {
 		return readerQuery{}, errVaultPolicy
 	}
 	return readerQuery{Op: "read", Ref: ref, Automatic: id}, nil

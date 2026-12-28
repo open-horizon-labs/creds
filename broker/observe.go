@@ -29,7 +29,14 @@ var actionName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
 var errObserve = errors.New("observation not authorized")
 
 func (r credentialRequest) validObservation() bool {
-	return r.Op == "observe" && actionName.MatchString(r.Ref) && r.Method == "" && r.Items == nil && r.Minutes == 0 && r.Reason == ""
+	if r.Op != "observe" || !actionName.MatchString(r.Ref) || r.Method != "" || r.Items != nil || r.Minutes != 0 {
+		return false
+	}
+	if isTranscript(r.Ref) {
+		_, err := transcriptInput(r)
+		return err == nil
+	}
+	return r.Reason == ""
 }
 
 // Neither the action description nor the permitted objective comes from the
@@ -39,6 +46,7 @@ type observation struct {
 	Description string `json:"description"`
 	Intent      string `json:"intent"`
 	mode        string
+	tokenRef    string // Root policy only; never included in the review or response.
 }
 
 func loadObservation(action string) (observation, error) {
@@ -68,19 +76,27 @@ func loadObservation(action string) (observation, error) {
 
 func parseObservation(action, data string) (observation, error) {
 	lines := strings.Split(strings.TrimSuffix(data, "\n"), "\n")
+	var ref string
+	if isTranscript(action) {
+		if len(lines) != 4 || lines[0] != "delegated" || !canonicalFieldRef.MatchString(lines[3]) || readVault(lines[3]) == "" {
+			return observation{}, errObserve
+		}
+		ref, lines = lines[3], lines[:3]
+	}
 	if len(lines) != 3 || !validText(lines[1], 1024) || !validText(lines[2], 1024) {
 		return observation{}, errObserve
 	}
 	switch lines[0] {
 	case "any", "shadow", "delegated":
-		return observation{action, lines[1], lines[2], lines[0]}, nil
+		return observation{action, lines[1], lines[2], lines[0], ref}, nil
 	}
 	return observation{}, errObserve
 }
 
-// Helpers have separate UIDs and no inherited environment, reader handles,
-// credentials, supplementary groups, interactive shell or user-supplied args.
-func runObserver(ctx context.Context, account, program, action string, input []byte) ([]byte, error) {
+// Helpers have separate UIDs, no inherited environment, reader handles,
+// supplementary groups or user-supplied argv. Only the dedicated transcript
+// adapter receives its pinned service token, on a private stdin pipe.
+func runObserver(ctx context.Context, account, program, action string, input []byte, limit int64) ([]byte, error) {
 	u, err := user.Lookup(account)
 	if err != nil {
 		return nil, errObserve
@@ -104,8 +120,8 @@ func runObserver(ctx context.Context, account, program, action string, input []b
 	if err != nil || cmd.Start() != nil {
 		return nil, errObserve
 	}
-	data, err := io.ReadAll(io.LimitReader(out, 1025))
-	if err != nil || len(data) > 1024 {
+	data, err := io.ReadAll(io.LimitReader(out, limit+1))
+	if err != nil || int64(len(data)) > limit {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, errObserve
@@ -118,7 +134,7 @@ func runObserver(ctx context.Context, account, program, action string, input []b
 
 func reviewObservation(ctx context.Context, p observation) string {
 	input, _ := json.Marshal(p)
-	data, err := runObserver(ctx, "fleet-review", "/usr/local/libexec/creds-review", "", input)
+	data, err := runObserver(ctx, "fleet-review", "/usr/local/libexec/creds-review", "", input, 1024)
 	if err == nil {
 		switch v := strings.TrimSuffix(string(data), "\n"); v {
 		case "allow", "deny", "uncertain":
@@ -171,7 +187,15 @@ func (s grantSession) observe(ctx context.Context, r credentialRequest) ([]byte,
 	if log.Info(fmt.Sprintf("agent=%s action=%s mode=%s review=%s permitted=%t", s.owner, p.Action, p.mode, decision, err == nil)) != nil || err != nil || !s.alive() {
 		return nil, errObserve
 	}
-	data, err := runObserver(ctx, "fleet-observe", adapterDir+p.Action, p.Action, nil)
+	var data []byte
+	if isTranscript(p.Action) {
+		data, err = s.transcript(ctx, r, p, until)
+	} else {
+		data, err = runObserver(ctx, "fleet-observe", adapterDir+p.Action, p.Action, nil, 1024)
+		if err == nil {
+			data, err = summary(data)
+		}
+	}
 	if err != nil || ctx.Err() != nil || !s.alive() {
 		return nil, errObserve
 	}
@@ -180,7 +204,7 @@ func (s grantSession) observe(ctx context.Context, r credentialRequest) ([]byte,
 			return nil, errObserve
 		}
 	}
-	return summary(data)
+	return data, nil
 }
 
 // Shadow is only for operations already safe for Any. A shadow decision never

@@ -566,7 +566,7 @@ def _broker_read(reference):
     return _credential(_exchange('read', ref=reference))
 
 
-def _catalog_rows():
+def _catalog_rows(*, automatic=False):
     try:
         rows = json.loads(_exchange('catalog').decode())
     except (ValueError, RecursionError):
@@ -581,20 +581,27 @@ def _catalog_rows():
                 or not isinstance(fields, list) or not fields
                 or not all(_printable(f) and _backup_ref(ref + '/' + f, read=True) for f in fields)):
             raise Problem('invalid backup catalog entry')
+        if automatic:
+            selected = row.get('automatic', [])
+            if not isinstance(selected, list) or any(f not in fields for f in selected):
+                raise Problem('invalid automatic field list')
+            if not selected:
+                continue
+            fields = selected
         yield ref, title, fields
 
 
-def _catalog(query):
+def _catalog(query, *, automatic=False):
     query = query.casefold()
-    for ref, title, fields in _catalog_rows():
+    for ref, title, fields in _catalog_rows(automatic=automatic):
         if query in ref.casefold() or query in title.casefold() or any(query in f.casefold() for f in fields):
             print(ref, title, *fields, sep='\t')
 
 
-def _observe(name):
+def _observe(name, **params):
     if not re.fullmatch('[a-z][a-z0-9-]{0,47}', name):
         raise Problem('expected a lowercase operation name beginning with a letter (1–48 letters, digits or hyphens)')
-    data = _exchange('observe', ref=name)
+    data = _exchange('observe', ref=name, **params)
     try:
         result = json.loads(data.decode())
         if not isinstance(result, dict):
@@ -863,6 +870,14 @@ def main():
             p.add_argument('--json-stdin', action='store_true')
     p = commands.add_parser('catalog', help='search item refs, titles and field names (optional backup broker)')
     p.add_argument('query', nargs='?', default='')
+    p.add_argument('--automatic', action='store_true', help='show only fields the broker allows without a grant')
+    p = commands.add_parser('transcript', help='delegated transcript search or one page; no audio or account access')
+    actions = p.add_subparsers(dest='operation', required=True)
+    search = actions.add_parser('search')
+    search.add_argument('query')
+    page = actions.add_parser('read')
+    page.add_argument('recording')
+    page.add_argument('--offset', type=int, default=0)
     p = commands.add_parser('observe', help='run a fixed broker observation and print its JSON result')
     p.add_argument('name', metavar='NAME')
     p = commands.add_parser('ssh-key', help='verify a pinned client key or find an automatic key by fingerprint')
@@ -886,7 +901,16 @@ def main():
     if args.action == 'run':
         return run(args.env, args.command)
     if args.action == 'catalog':
-        return _catalog(args.query)
+        return _catalog(args.query, automatic=args.automatic)
+    if args.action == 'transcript':
+        if args.operation == 'search':
+            if not args.query.isprintable() or not 2 <= len(args.query.strip()) <= 500:
+                raise Problem('use 2–500 printable characters for a transcript search')
+            return _observe('speakr-search', reason=args.query.strip())
+        if (not re.fullmatch(r'[1-9][0-9]{0,9}', args.recording)
+                or int(args.recording) > 2147483647 or not 0 <= args.offset <= 4194304):
+            raise Problem('use a recording ID and the offset returned by the previous page')
+        return _observe('speakr-read', reason=f'{args.recording}:{args.offset}')
     if args.action == 'observe':
         return _observe(args.name)
     if args.action == 'ssh-key':
