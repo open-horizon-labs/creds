@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -149,6 +150,10 @@ func parseVaultPolicy(b []byte) (vaultPolicy, error) {
 	if fields != nil {
 		p.AutomaticFields = make(map[string]bool, len(fields))
 		for _, ref := range fields {
+			parts := strings.SplitN(ref, "/", 5)
+			if len(parts) == 5 && (attachmentField(parts[4]) || strings.HasPrefix(parts[4], "attachment-part:")) {
+				return vaultPolicy{}, errVaultPolicy
+			}
 			if p.Services[readVault(ref)] == "" || !canonicalFieldRef.MatchString(ref) || strings.ContainsAny(ref, "*?[]") || p.AutomaticFields[ref] {
 				return vaultPolicy{}, errVaultPolicy
 			}
@@ -210,6 +215,10 @@ func (p vaultPolicy) protected(vault string) bool {
 	return vault != "" && (p.Automatic == nil && p.Protected == nil || p.Protected[vault])
 }
 
+func attachmentField(field string) bool {
+	return strings.HasPrefix(field, "attachment-base64:")
+}
+
 func (p vaultPolicy) catalog(data []byte) ([]byte, error) {
 	if p.Automatic == nil && p.Protected == nil {
 		return data, nil
@@ -224,6 +233,12 @@ func (p vaultPolicy) catalog(data []byte) ([]byte, error) {
 		if p.Protected[vault] || p.Automatic[vault] != "" {
 			item.Automatic = nil // Only the broker can advertise a policy.
 			if p.Automatic[vault] != "" {
+				// File reads require a protected item grant, which a wholly
+				// automatic vault cannot issue.
+				item.Fields = slices.DeleteFunc(item.Fields, attachmentField)
+				if len(item.Fields) == 0 {
+					continue
+				}
 				item.Automatic = item.Fields
 			} else if len(p.AutomaticFields) != 0 && p.Services[vault] != "" {
 				for _, field := range item.Fields {

@@ -1,8 +1,10 @@
 """Use named entries in a dedicated Strongbox/KeePass database."""
 import argparse
 from datetime import timedelta
+import errno
 import fcntl
 import getpass
+import hashlib
 import hmac
 import http.client
 import json
@@ -566,6 +568,46 @@ def _broker_read(reference):
     return _credential(_exchange('read', ref=reference))
 
 
+def _attachment(reference, destination):
+    item, _, field = reference.rpartition('/')
+    prefix, _, name = field.partition(':')
+    if (not _backup_ref(item, canonical=True) or not _reference_text(reference)
+            or prefix != 'attachment-base64' or not name.strip()):
+        raise Problem('expected backup://Vault/id:ITEM_ID/attachment-base64:NAME from the catalog')
+    if os.path.lexists(destination):
+        raise Problem('attachment destination already exists')
+
+    capacity = 1024 * 1024 - 40
+    digest = hashlib.sha256()
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        temporary = Path(directory) / 'attachment'
+        with temporary.open('xb') as output:
+            os.fchmod(output.fileno(), 0o600)
+            index = 0
+            while True:
+                packet = _exchange('read', ref=f'{item}/attachment-part:{index}:{name}')
+                if len(packet) < 40:
+                    raise Problem('incomplete attachment header')
+                if index == 0:
+                    header = packet[:40]
+                    remaining = int.from_bytes(header[:8], 'big')
+                elif packet[:40] != header:
+                    raise Problem('attachment changed during transfer')
+                data = memoryview(packet)[40:]
+                if len(data) != min(remaining, capacity):
+                    raise Problem('invalid attachment part length')
+                digest.update(data)
+                output.write(data)
+                remaining -= len(data)
+                if not remaining:
+                    break
+                index += 1
+            if digest.digest() != header[8:]:
+                raise Problem('attachment integrity check failed')
+        # Publish only the verified file, without replacing a racing destination.
+        os.link(temporary, destination)
+
+
 def _catalog_rows(*, automatic=False):
     try:
         rows = json.loads(_exchange('catalog').decode())
@@ -746,6 +788,7 @@ def _read_guidance(reference, needs_grant):
     vault, selector, field = reference.removeprefix('backup://').split('/', 2)
     if not selector.startswith('id:'):
         return problem + repair
+    field = re.sub(r'^attachment-part:[0-9]+:', 'attachment-base64:', field)
     item = f'backup://{vault}/{selector}'
     try:
         row = _selected_rows({item}).get(item)
@@ -813,7 +856,13 @@ def run(assignments, command):
     environment = os.environ | values
     if op and 'OP_CONNECT_TOKEN' not in values:
         environment.pop('OP_CONNECT_TOKEN', None)
-    os.execvpe(command[1], command[1:], environment)
+    try:
+        os.execvpe(command[1], command[1:], environment)
+    except OSError as error:
+        if error.errno != errno.E2BIG:
+            raise
+        raise Problem('command arguments or environment too large; use creds attachment '
+                      'REFERENCE --out PATH for attachments') from None
 
 
 def request(entry, method, path, body):
@@ -868,6 +917,9 @@ def main():
             p.add_argument('method', choices=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
             p.add_argument('path')
             p.add_argument('--json-stdin', action='store_true')
+    p = commands.add_parser('attachment', help='save a granted backup attachment to a new private file')
+    p.add_argument('reference')
+    p.add_argument('--out', type=Path, required=True)
     p = commands.add_parser('catalog', help='search item refs, titles and field names (optional backup broker)')
     p.add_argument('query', nargs='?', default='')
     p.add_argument('--automatic', action='store_true', help='show only fields the broker allows without a grant')
@@ -900,6 +952,8 @@ def main():
     args = parser.parse_args()
     if args.action == 'run':
         return run(args.env, args.command)
+    if args.action == 'attachment':
+        return _attachment(args.reference, args.out)
     if args.action == 'catalog':
         return _catalog(args.query, automatic=args.automatic)
     if args.action == 'transcript':
