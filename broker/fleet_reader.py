@@ -1,10 +1,13 @@
 """Private, read-only catalog and scoped field lookup for the approval verifier."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
+from urllib.parse import quote
 
 
 SNAPSHOT = Path('/var/lib/fleet-approvals/vault.kdbx')
@@ -14,6 +17,9 @@ _ITEM_ID = re.compile(r'[A-Za-z0-9_-]+')
 # before Go's JSON escaping. The broker bounds the public request separately.
 _MAX_REQUEST = 320 * 1024
 _MAX_SECRET = 1024 * 1024
+_ATTACHMENT = 'attachment-base64:'
+_PART = 'attachment-part:'
+_PART_SIZE = _MAX_SECRET - 40  # total bytes (uint64), SHA-256, then raw data
 
 
 def _name(text):
@@ -61,12 +67,53 @@ def _values(entry, native):
     if native or 'password' not in custom:
         yield 'password', entry.password
     for key, value in custom.items():
-        if not _name(key):
+        if not _name(key) or key.startswith((_ATTACHMENT, _PART)):
             continue
         label = key.strip().casefold()
         if label.startswith('1password ') or label in ('username', 'password', 'notes', 'url'):
             continue
         yield key, value
+
+
+def _attachments(entry, ref):
+    # Inspect names only for the catalog. Never treat the exporter's copy of
+    # the entire item (including excluded fields) as an ordinary file.
+    files = {}
+    for attachment in entry.attachments:
+        name = attachment.filename
+        if not name or name.casefold() == '1password-item.json':
+            continue
+        token = quote(name, safe=' ')
+        # Leave space for a part number under the same reference limit.
+        if not _name(ref + '/attachment-part:4294967295:' + token):
+            token = 'sha256-' + hashlib.sha256(name.encode()).hexdigest()
+            if not _name(ref + '/attachment-part:4294967295:' + token):
+                continue
+        files[token] = None if token in files else attachment
+    return files
+
+
+def _attachment(entry, ref, key):
+    if key.startswith(_PART):
+        number, sep, token = key[len(_PART):].partition(':')
+        if not sep or not re.fullmatch(r'0|[1-9][0-9]{0,9}', number):
+            raise FieldUnavailable
+        offset = int(number) * _PART_SIZE
+    else:
+        token = key[len(_ATTACHMENT):]
+        offset = None
+    file = _attachments(entry, ref).get(token)
+    if file is None:
+        raise FieldUnavailable
+    data = file.data
+    if offset is None:
+        if not data or len(data) > _MAX_SECRET // 4 * 3:
+            raise FieldUnavailable
+        return base64.b64encode(data)
+    if offset and offset >= len(data):
+        raise FieldUnavailable
+    header = len(data).to_bytes(8, 'big') + hashlib.sha256(data).digest()
+    return header + memoryview(data)[offset:offset + _PART_SIZE]
 
 
 def _source(entry, automatic):
@@ -205,6 +252,8 @@ class _Vault:
             self._check_source(entry)
             selector = 'id:' + item_id
             fields = [key for key, _ in self._fields(entry, selector)]
+            fields.extend(_ATTACHMENT + token for token, file in
+                          _attachments(entry, self.prefix + selector).items() if file is not None)
             if fields:
                 yield {'ref': self.prefix + selector, 'title': entry.title, 'fields': fields}
 
@@ -260,6 +309,12 @@ class _Vault:
         if automatic is None and self.prefix + selector not in allowed:
             raise ValueError
         self._check_source(entry, automatic)
+        if key.startswith((_ATTACHMENT, _PART)):
+            # Neither whole-vault access, automatic pins, services nor title
+            # aliases confer file access. Only this exact granted item does.
+            if automatic is not None or not path.startswith('id:'):
+                raise FieldUnavailable
+            return _attachment(entry, self.prefix + selector, key)
         return self._read_field(entry, selector, key)
 
 

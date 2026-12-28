@@ -1,5 +1,6 @@
 import base64
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import http.server
 import io
@@ -792,6 +793,66 @@ sys.exit(subprocess.run(sys.argv[-1], shell=True, cwd=os.environ['HOME']).return
                 with self.assertRaises(creds.Problem):
                     self.control('grant', *items, '--reason', reason, '--minutes', str(minutes))
             sock.assert_not_called()
+
+    attachment = 'backup://Team/id:abc/attachment-base64:Δ key:1'
+
+    def test_attachment_binary_and_empty(self):
+        content = b'\xff' * (1024 * 1024 - 40) + b'\0\n'
+        header = len(content).to_bytes(8, 'big') + hashlib.sha256(content).digest()
+        requests = self.serve(header + content[:-2], header + content[-2:],
+                              bytes(8) + hashlib.sha256(b'').digest())
+        for filename, expected in [('binary', content), ('empty', b'')]:
+            out = self.root / filename
+            self.assertEqual(self.control('attachment', self.attachment, '--out', str(out)), '')
+            self.assertEqual(out.read_bytes(), expected)
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(requests.result(), [
+            {'op': 'read', 'ref': f'backup://Team/id:abc/attachment-part:{i}:Δ key:1'}
+            for i in (0, 1, 0)])
+        self.execute.assert_not_called()
+
+    def test_attachment_failed_transfer_leaves_nothing(self):
+        chunk = bytes(1024 * 1024 - 40)
+        size = (len(chunk) + 1).to_bytes(8, 'big')
+        digest = hashlib.sha256(chunk + b'x').digest()
+        first = size + digest + chunk
+        before = set(self.root.iterdir())
+        for packets in ([bytes(39)], [first[:-1]], [first + b'x'], [first, size + digest],
+                        [first, size + digest + b'y'], [first, size + bytes(32) + b'x'],
+                        [first, bytes(8) + digest + b'x'], [first, creds.Problem('expired')]):
+            with patch.object(creds, '_exchange', side_effect=packets), self.assertRaises(creds.Problem):
+                self.control('attachment', self.attachment, '--out', str(self.root / 'out'))
+            self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_attachment_requires_canonical_reference_and_new_path(self):
+        out = self.root / 'out'
+        with patch.object(creds, '_exchange') as exchange:
+            for ref in ('op://Team/id:abc/attachment-base64:file', 'backup://Team/id:abc/password',
+                        'backup://Team/title/attachment-base64:file', self.attachment + '/more',
+                        'backup://Team/id:abc/attachment-base64:'):
+                with self.assertRaises(creds.Problem):
+                    self.control('attachment', ref, '--out', str(out))
+            out.write_bytes(b'keep')
+            link = self.root / 'link'
+            link.symlink_to(self.root / 'missing')
+            for path in (out, link):
+                with self.assertRaises(creds.Problem):
+                    self.control('attachment', self.attachment, '--out', str(path))
+            exchange.assert_not_called()
+            self.assertEqual(out.read_bytes(), b'keep')
+            self.assertTrue(link.is_symlink())
+            self.assertFalse(link.exists())
+
+    def test_attachment_environment_and_size_error(self):
+        value = base64.b64encode(b'\0\xff')
+        requests = self.serve(value, value)
+        self.cli('DATA=' + self.attachment)
+        self.assertEqual(self.execute.call_args.args[2]['DATA'], value.decode())
+        self.execute.side_effect = OSError(errno.E2BIG, 'private diagnostic')
+        with self.assertRaisesRegex(creds.Problem, 'creds attachment') as error:
+            self.cli('DATA=' + self.attachment)
+        self.assertNotIn('private', str(error.exception))
+        self.assertEqual(requests.result(), [{'op': 'read', 'ref': self.attachment}] * 2)
 
     def test_backup_matching_connect_vault_only_sends_reads(self):
         self.op()

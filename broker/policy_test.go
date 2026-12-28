@@ -80,6 +80,7 @@ func TestAutomaticFieldPolicy(t *testing.T) {
 		`["backup://Team/id:x/key?"]`, `["backup://Team/id:x/[ab]"]`,
 		`["backup://Team/id:x"]`, `["backup://Team/id:x/"]`,
 		`["backup://Team/id:x/   "]`, `["backup://Team/id:x//key"]`,
+		`["backup://Team/id:x/attachment-base64:file"]`, `["backup://Team/id:x/attachment-part:0:file"]`,
 		`["backup://Team/id:x/\ud800"]`, `["backup://Team/id:x/key\n"]`,
 		`["backup://Team/id:x/` + strings.Repeat("é", 100) + `"]`,
 	} {
@@ -195,7 +196,7 @@ func testBrokerVaultPolicy(t *testing.T, policy string) {
 		calls++
 		last = q
 		if q.Op == "catalog" {
-			return []byte(`[{"ref":"backup://Team/id:x","title":"Shared"},{"ref":"backup://Automation/id:x","title":"Shared"},{"ref":"backup://Hidden/id:x","title":"Unknown"}]`), nil
+			return []byte(`[{"ref":"backup://Team/id:x","title":"Shared","fields":["password"]},{"ref":"backup://Automation/id:x","title":"Shared","fields":["password"]},{"ref":"backup://Hidden/id:x","title":"Unknown","fields":["password"]}]`), nil
 		}
 		return []byte("value"), nil
 	}

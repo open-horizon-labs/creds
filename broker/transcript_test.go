@@ -65,6 +65,21 @@ func TestTranscriptBoundary(t *testing.T) {
 	}
 }
 
+func TestAttachmentCatalogRequiresReview(t *testing.T) {
+	p := vaultPolicy{Automatic: map[string]string{"Tools": "source"}, Protected: map[string]bool{"Personal": true}}
+	result, err := p.catalog([]byte(`[
+		{"ref":"backup://Tools/id:a","fields":["attachment-base64:doc","token"]},
+		{"ref":"backup://Tools/id:b","fields":["attachment-base64:key"]},
+		{"ref":"backup://Personal/id:c","fields":["attachment-base64:key"]}
+	]`))
+	var items []catalogItem
+	if err != nil || json.Unmarshal(result, &items) != nil || len(items) != 2 ||
+		strings.Join(items[0].Automatic, ",") != "token" || strings.Join(items[0].Fields, ",") != "token" ||
+		len(items[1].Automatic) != 0 || strings.Join(items[1].Fields, ",") != "attachment-base64:key" {
+		t.Fatal(string(result), err)
+	}
+}
+
 func TestAutomaticCatalogDisclosure(t *testing.T) {
 	p := vaultPolicy{Protected: map[string]bool{"Team": true}, Services: map[string]string{"Team": "source"}, AutomaticFields: map[string]bool{"backup://Team/id:abc/token": true}}
 	result, err := p.catalog([]byte(`[{"ref":"backup://Team/id:abc","title":"Mixed","fields":["password","token"],"automatic":["password"]}]`))

@@ -87,6 +87,21 @@ Upgrade Linux relays as well as brokers before enabling these commands.
 
 For review, install `creds-review` at `/usr/local/libexec/creds-review` with a separate unprivileged `fleet-review` account. Set `/etc/fleet-observe/review.json` to `{"url":"http://127.0.0.1:8080/v1/chat/completions","model":"local-model"}`. Optional `token_file` must be under `/etc/fleet-observe/`. Files must be root-owned, readable only by root and the review group. Use a trusted network or authenticated tunnel. Only the fixed policy text is sent; the reviewer does not see the conversation, agent claims, results, or vault. This assesses an operator-defined objective, not inferred user intent. Check `journalctl -t creds-observe` before enabling delegation. No review can issue a vault grant.
 
+## Protected attachments
+
+`creds catalog` and the item review include `attachment-base64:` fields.
+Use the exact canonical item ID and selector. The broker excludes its
+`1password-item.json` metadata, skips ambiguous duplicate filenames and
+escapes separators in names. Overlong names use a SHA-256 filename selector.
+Only a session grant for that item permits file reads; automatic, service
+and title-based lookups cannot fetch attachments.
+
+For a small file use `creds run --env 'KEY_B64=backup://Team/id:ITEM/attachment-base64:sign.der' -- trusted-command`.
+For raw bytes, empty files or files too large for the environment, use
+`creds attachment 'backup://Team/id:ITEM/attachment-base64:sign.der' --out /private/new-file`.
+Every part needs a live grant. Remove the file as soon as the consumer exits;
+revocation cannot retract a file already written.
+
 ## Optional native Fleet database
 
 Only on an enrolled, tiered broker. Keep `Fleet` in `protected`, its original
