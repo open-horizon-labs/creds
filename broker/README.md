@@ -11,6 +11,34 @@ Choose **one role per socket**. A Linux broker reads a local snapshot and verifi
 - A session is more than a supplied ID. The verifier checks the live process tree, UID, process start time and open session journal. On supported omp and pi versions it also checks the direct child's pending tool call on entry. Linux also supports Codex rollout journals; macOS supports a pinned omp executable. Unrecognized sessions fail closed. The socket peer must remain connected through approval.
 - Grants cover **all exposed fields** of the selected item IDs, including updates to those IDs, for 1–240 minutes, not just the reason or a particular command. Grants do not slide on use. Remote scope also binds the worker and boot. Revoke in the same session when finished. Rebooting the broker clears grants. A chat review or reminder cannot authorize a grant.
 
+## Optional omp grant controls on Linux
+
+A trusted omp extension can show and end its session's grants while no tool
+call is pending. This works on the local broker or a Linux worker relay.
+Only the socket host needs the update: the relay never sends the proof or
+a new operation to the remote broker.
+
+- During a pending tool call, send `{"op":"controls"}` on its own socket,
+  without the review prefix. The ordinary live omp and pending journal checks
+  must pass. The normal success frame contains 32 fresh random bytes encoded
+  as 64 lowercase hex characters.
+- Keep that proof in the owning extension's memory only. Never put it in chat,
+  logs, command arguments, the environment or a UI response. On a new socket,
+  send `{"op":"control-status","ref":"PROOF"}` or
+  `{"op":"control-revoke","ref":"PROOF"}` with no other fields. The caller
+  must still be a child or descendant of the same live omp (UID, PID and
+  start time), with the same open journal session. A session ID alone is
+  insufficient. Replies are ordinary status or revoke replies; revoke ends
+  **all** grants for that session and cannot recover already released values.
+- Issuing a new proof replaces the previous one for that session. The socket
+  host keeps only the most recent 1,024 session bindings and proof digests in
+  its root-only runtime directory. Reboot, eviction or loss of the proof
+  requires a new pending tool call to enroll again. Losing controls does not
+  revoke a grant. Ordinary status and revoke still require the usual checks.
+
+Controls cannot authorize a read, review, approval or extension of access.
+The device signature and the ordinary tool and relay checks are unchanged.
+
 ## Build on Linux
 
 Use Go 1.26 or later, GNU Make and Linux with `SO_PEERPIDFD` (6.5 or later). Build without root. From this directory, stage **one** package into an empty absolute path for review, then install its contents with root ownership through your system package manager:
