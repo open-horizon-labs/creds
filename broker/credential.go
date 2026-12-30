@@ -182,9 +182,13 @@ func serveCredential(handle func(context.Context, credentialPeer, credentialRequ
 			return errSession
 		}
 	} else if !req.discovery() {
-		p.owner, p.peerStart, err = agentForPeer(p.pid, p.uid, true)
+		proof, err := p.prepareRequest(&req, grantDir, agentForPeer)
 		if err != nil {
 			return err
+		}
+		if proof != nil {
+			defer clear(proof)
+			return sendCredential(c, proof)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 155*time.Second)
@@ -247,6 +251,11 @@ func parseCredentialRequest(r io.Reader) (credentialRequest, error) {
 	switch req.Op {
 	case "read", "grant", "catalog", "targets", "status", "revoke", "remind", "observe":
 		return req, nil
+	case "controls", "control-status", "control-revoke":
+		if validControlRequest(b, req) {
+			return req, nil
+		}
+		return req, errSession
 	}
 	return req, errors.New("unsupported credential operation")
 }
